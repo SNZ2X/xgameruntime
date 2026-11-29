@@ -6,4 +6,7 @@ namespace nexus
 using CloudShutdownCallback = HRESULT( WINAPI * )( void * );
 HRESULT RegisterCloudShutdown( CloudShutdownCallback callback, void *context ) noexcept;
 HRESULT DrainCloudShutdown();
+/* Explicit runtime shutdown also retires the persistent XGameSave sessions.
+ * Never called from DllMain. */
+HRESULT DrainGameSaveSessions() noexcept;
 }

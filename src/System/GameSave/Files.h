@@ -437,7 +437,15 @@ static HRESULT files_cloud_download( struct XGameSaveProvider *provider, const c
         explicit staging_cs_scope( CRITICAL_SECTION *cs ) : value( cs ) { InitializeCriticalSection( value ); }
         ~staging_cs_scope() { DeleteCriticalSection( value ); }
     } staging_cs( &staging.cs );
-    staging.files = TRUE; staging.transport = provider->transport; staging.user = provider->user; staging.auth = provider->auth;
+    struct staging_auth_scope
+    {
+        char *value;
+        explicit staging_auth_scope( const char *auth ) : value( auth ? strdup( auth ) : NULL ) {}
+        ~staging_auth_scope() { free( value ); }
+    } staging_auth( provider->auth );
+    if ( provider->auth && !staging_auth.value ) return E_OUTOFMEMORY;
+    staging.files = TRUE; staging.transport = provider->transport; staging.user = provider->user;
+    staging.auth = staging_auth.value;
     strcpy( staging.base, provider->base );
     char saved[FILES_PATH], incoming[FILES_PATH], target[FILES_PATH], backup[FILES_PATH];
     WCHAR fromW[FILES_PATH], targetW[FILES_PATH], backupW[FILES_PATH];
