@@ -28,6 +28,7 @@
 #include "../HttpClient.h"
 #include <cstdarg>
 #include <type_traits>
+#include <thread>
 
 #include <bcrypt.h>
 
@@ -156,6 +157,12 @@ public:
                            SIZE_T *size ) override
     {
         return xuser_signed_request( user, method, url, authorization, headers, body, bodySize, status, output, size );
+    }
+    bool SupportsBoundedAtomRead() const override { return true; }
+    HRESULT ReadAtomBounded( XUserHandle user, const char *url, const char *authorization, const char *headers,
+                             SIZE_T limit, SRWLOCK *signatureLock, DWORD *status, BYTE **output, SIZE_T *size ) override
+    {
+        return xuser_signed_get_bounded( user, url, authorization, headers, limit, signatureLock, status, output, size );
     }
     HRESULT DirectRequest( const WCHAR *method, const WCHAR *url, const WCHAR *headers, const void *body,
                            DWORD bodySize, DWORD *status, BYTE **output, SIZE_T *size ) override
@@ -917,7 +924,7 @@ static HRESULT save_refresh_authorization( struct XGameSaveProvider *provider )
 
 static HRESULT cloud_request( struct XGameSaveProvider *provider, const char *method, const char *path,
                               const char *extraHeaders, const void *body, DWORD bodySize, DWORD *status, BYTE **buffer,
-                              SIZE_T *bufferSize )
+                              SIZE_T *bufferSize, SIZE_T limit = 0, SRWLOCK *signatureLock = nullptr )
 {
     char url[2048], headers[1024];
     HRESULT hr;
@@ -925,9 +932,11 @@ static HRESULT cloud_request( struct XGameSaveProvider *provider, const char *me
     snprintf( url, sizeof( url ), "%s%s", provider->base, path );
     snprintf( headers, sizeof( headers ), "x-xbl-contract-version: 107\r\nx-xbl-pfn: %s\r\n%s",
               GetSavePackageFamilyName(), extraHeaders ? extraHeaders : "" );
-    hr = GetSaveTransport( provider )
-             .SignedRequest( provider->user, method, url, provider->auth, headers, body, bodySize, status, buffer,
-                             bufferSize );
+    auto &transport = GetSaveTransport( provider );
+    hr = limit ? transport.ReadAtomBounded( provider->user, url, provider->auth, headers, limit, signatureLock,
+                                            status, buffer, bufferSize )
+               : transport.SignedRequest( provider->user, method, url, provider->auth, headers, body, bodySize,
+                                          status, buffer, bufferSize );
 
     if ( SUCCEEDED( hr ) && *status >= 400 ) WARN( "save request failed with status %lu\n", *status );
     return hr;
@@ -1089,13 +1098,109 @@ static void cloud_disable( struct XGameSaveProvider *provider )
     ERR( "cloud saves disabled for this session, continuing with local saves only.\n" );
 }
 
+struct downloaded_atom
+{
+    HRESULT hr{ E_FAIL };
+    BYTE *data{};
+    SIZE_T size{};
+    downloaded_atom() = default;
+    downloaded_atom( const downloaded_atom & ) = delete;
+    ~downloaded_atom() { free( data ); }
+};
+
+static void fetch_save_atom( XGameSaveProvider *provider, const blob_entry &entry, downloaded_atom &result,
+                             SIZE_T limit = 0, SRWLOCK *signatureLock = nullptr )
+{
+    char path[sizeof( entry.atom ) + 1];
+    DWORD status = 0;
+    snprintf( path, sizeof( path ), "/%s", entry.atom );
+    result.hr = cloud_request( provider, "GET", path, nullptr, nullptr, 0, &status, &result.data, &result.size,
+                               limit, signatureLock );
+    if ( SUCCEEDED( result.hr ) && status != 200 ) result.hr = E_FAIL;
+}
+
+static HRESULT stage_save_atom( XGameSaveProvider *provider, const char *name, blob_entry &entry,
+                               downloaded_atom &result )
+{
+    char blob[2048];
+    if ( FAILED( result.hr ) ) return result.hr;
+    if ( result.size > UINT_MAX ) return E_GS_UPDATE_TOO_BIG;
+    if ( !blob_path( provider, name, entry.name, blob, sizeof( blob ) ) ) return E_OUTOFMEMORY;
+    HRESULT hr = write_file( blob, result.data, result.size );
+    if ( SUCCEEDED( hr ) ) entry.size = result.size;
+    free( result.data );
+    result.data = nullptr;
+    return hr;
+}
+
+static HRESULT download_save_atoms( XGameSaveProvider *provider, container_state &state )
+{
+    constexpr SIZE_T pairBodyLimit = 8 * 1024 * 1024;
+    bool parallel = GetSaveTransport( provider ).SupportsBoundedAtomRead();
+    for ( UINT32 i = 0; i < state.count; )
+    {
+        if ( !parallel || i + 1 == state.count )
+        {
+            downloaded_atom atom;
+            fetch_save_atom( provider, state.blobs[i], atom );
+            HRESULT hr = stage_save_atom( provider, state.name, state.blobs[i], atom );
+            if ( FAILED( hr ) ) return hr;
+            ++i;
+            continue;
+        }
+
+        downloaded_atom pair[2];
+        SRWLOCK signing = SRWLOCK_INIT;
+        std::thread other;
+        try
+        {
+            other = std::thread( [&] { fetch_save_atom( provider, state.blobs[i + 1], pair[1], pairBodyLimit, &signing ); } );
+        }
+        catch ( const std::system_error & ) { parallel = false; }
+        catch ( const std::bad_alloc & ) { parallel = false; }
+        if ( !other.joinable() ) continue;
+        fetch_save_atom( provider, state.blobs[i], pair[0], pairBodyLimit, &signing );
+        other.join();
+
+        /* Finished reads are owned by this thread. A real network error in
+         * either slot takes precedence over a local size limit in the other. */
+        for ( const auto &atom : pair )
+            if ( FAILED( atom.hr ) && atom.hr != NEXUS_HTTP_BODY_LIMIT ) return atom.hr;
+
+        for ( unsigned j = 0; j < 2; ++j )
+        {
+            if ( pair[j].hr == NEXUS_HTTP_BODY_LIMIT )
+            {
+                parallel = false;
+                free( pair[j].data );
+                pair[j].data = nullptr;
+                continue;
+            }
+            HRESULT hr = stage_save_atom( provider, state.name, state.blobs[i + j], pair[j] );
+            if ( FAILED( hr ) ) return hr;
+        }
+        /* All bounded buffers are released before falling back. Do not fetch a
+         * successful sibling again; only the complete container is published. */
+        for ( unsigned j = 0; j < 2; ++j )
+        {
+            if ( pair[j].hr != NEXUS_HTTP_BODY_LIMIT ) continue;
+            downloaded_atom atom;
+            fetch_save_atom( provider, state.blobs[i + j], atom );
+            HRESULT hr = stage_save_atom( provider, state.name, state.blobs[i + j], atom );
+            if ( FAILED( hr ) ) return hr;
+        }
+        i += 2;
+    }
+    return S_OK;
+}
+
 static HRESULT cloud_download_into( struct XGameSaveProvider *provider, const char *name, const char *display,
                                     const char *remoteTime )
 {
     struct container_state state = { 0 };
-    char path[1024], dir[2048], blob[2048], *enc, *key;
-    SIZE_T size, dataSize;
-    BYTE *buffer, *data;
+    char path[1024], dir[2048], *enc, *key;
+    SIZE_T size;
+    BYTE *buffer;
     const char *atoms, *value;
     DWORD status;
     HRESULT hr;
@@ -1140,26 +1245,7 @@ static HRESULT cloud_download_into( struct XGameSaveProvider *provider, const ch
             hr = E_OUTOFMEMORY;
             break;
         }
-        snprintf( path, sizeof( path ), "/%s", atom );
-        data = NULL;
-        dataSize = 0;
-        if ( SUCCEEDED( hr = cloud_request( provider, "GET", path, NULL, NULL, 0, &status, &data, &dataSize ) ) &&
-             status == 200 )
-        {
-            if ( dataSize > UINT_MAX )
-                hr = E_GS_UPDATE_TOO_BIG;
-            else if ( !blob_path( provider, name, key, blob, sizeof( blob ) ) )
-                hr = E_OUTOFMEMORY;
-            else
-            {
-                hr = write_file( blob, data, dataSize );
-                entry->size = dataSize;
-                lstrcpynA( entry->atom, atom, sizeof( entry->atom ) );
-            }
-        }
-        else if ( SUCCEEDED( hr ) )
-            hr = E_FAIL;
-        free( data );
+        lstrcpynA( entry->atom, atom, sizeof( entry->atom ) );
         free( atom );
         free( key );
     }
@@ -1169,6 +1255,7 @@ static HRESULT cloud_download_into( struct XGameSaveProvider *provider, const ch
     if ( *value == '{' ) value = json_ws( value + 1 );
     if ( SUCCEEDED( hr ) && *value != '}' ) hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
     free( buffer );
+    if ( SUCCEEDED( hr ) ) hr = download_save_atoms( provider, state );
     if ( SUCCEEDED( hr ) ) hr = save_state( provider, &state );
 
     free_state( &state );

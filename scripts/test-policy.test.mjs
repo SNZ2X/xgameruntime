@@ -258,6 +258,11 @@ test('save commit recovery retains dirty revisions and tests cold relaunch confl
         assert.ok(fixture.includes('"'+label+'"'));
 });
 
+test('bounded parallel save downloads have a required native probe',()=>{
+    assert.match(read('tests/CMakeLists.txt'),/add_executable\(nexus_gamesave-parallel Nexus\/gamesave-parallel\.cpp\)/);
+    assert.match(read('scripts/test-component.mjs'),/\['nexus_gamesave-parallel', 70\]/);
+});
+
 test('save result APIs never inspect opaque async storage or share operation identities',()=>{
     const source=read('src/System/XGameSave.cpp');
     assert.doesNotMatch(source,/async->internal/);

@@ -29,6 +29,11 @@ HRESULT http_request_cancellable( const WCHAR *method, const WCHAR *url, char *d
                                   const std::atomic<bool> &cancel );
 HRESULT http_request_raw( const WCHAR *method, const WCHAR *url, const WCHAR *headers, const void *body, DWORD bodySize,
                           DWORD *status, BYTE **buffer, SIZE_T *bufferSize );
+/* Local body limit, distinct from any HTTP status/WinHTTP error. */
+inline constexpr HRESULT NEXUS_HTTP_BODY_LIMIT = MAKE_HRESULT( SEVERITY_ERROR, FACILITY_ITF, 0x6801 );
+/* For bounded atom GETs: only a 200 response has a payload to retain. */
+HRESULT http_get_raw_bounded( const WCHAR *url, const WCHAR *headers, SIZE_T limit,
+                             DWORD *status, BYTE **buffer, SIZE_T *bufferSize );
 HRESULT encode_base64( const UINT32 dataSize, const BYTE *data, const UINT32 base64Size, char *base64, BOOLEAN pad );
 HRESULT encode_base64_url( const UINT32 dataSize, const BYTE *data, const UINT32 base64Size, char *base64,
                            BOOLEAN pad );
