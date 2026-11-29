@@ -159,13 +159,19 @@ if(NEXUS_MIGRATION_PROBES)
     endforeach()
 endif()
 
-foreach(probe sync transfer commit atomic index fencing)
+foreach(probe sync transfer commit atomic index fencing lifecycle)
     add_executable(nexus_gamesave-${probe} Nexus/gamesave-${probe}.cpp)
     target_link_libraries(nexus_gamesave-${probe} PRIVATE xgameruntime-impl)
     target_compile_features(nexus_gamesave-${probe} PRIVATE cxx_std_23)
     target_link_options(nexus_gamesave-${probe} PRIVATE -static -static-libgcc -static-libstdc++)
     set_target_properties(nexus_gamesave-${probe} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 endforeach()
+
+add_executable(nexus_gamesave-parallel Nexus/gamesave-parallel.cpp)
+target_link_libraries(nexus_gamesave-parallel PRIVATE xgameruntime-impl)
+target_compile_features(nexus_gamesave-parallel PRIVATE cxx_std_23)
+target_link_options(nexus_gamesave-parallel PRIVATE -static -static-libgcc -static-libstdc++)
+set_target_properties(nexus_gamesave-parallel PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 add_executable(nexus_gamesave-file-paths Nexus/gamesave-file-paths.cpp)
 

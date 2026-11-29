@@ -225,8 +225,8 @@ static BOOL raw_has_transfer_encoding( HINTERNET request, HRESULT *error )
     return FALSE;
 }
 
-HRESULT http_request_raw( const WCHAR *method, const WCHAR *url, const WCHAR *headers, const void *body, DWORD bodySize,
-                          DWORD *status, BYTE **buffer, SIZE_T *bufferSize )
+static HRESULT http_request_raw_impl( const WCHAR *method, const WCHAR *url, const WCHAR *headers, const void *body,
+                                      DWORD bodySize, DWORD *status, BYTE **buffer, SIZE_T *bufferSize, SIZE_T limit )
 {
     URL_COMPONENTS uc = {
         .dwStructSize = sizeof( URL_COMPONENTS ), .dwHostNameLength = MAXDWORD, .dwUrlPathLength = MAXDWORD };
@@ -265,6 +265,9 @@ HRESULT http_request_raw( const WCHAR *method, const WCHAR *url, const WCHAR *he
     if ( !WinHttpQueryHeaders( request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                                WINHTTP_HEADER_NAME_BY_INDEX, status, &size, WINHTTP_NO_HEADER_INDEX ) )
         goto error;
+    /* A bounded atom GET needs a failed response's status, not its error
+     * body. A large 429/5xx therefore cannot resemble a large save atom. */
+    if ( limit && *status != 200 ) goto cleanup;
     /* Bodiless responses carry no bytes to compare against metadata length:
      * HEAD (the method is case-sensitive), informational 1xx, 204 and 304, and
      * a successful CONNECT whose body is a tunnel. Transfer-Encoding overrides
@@ -289,13 +292,25 @@ HRESULT http_request_raw( const WCHAR *method, const WCHAR *url, const WCHAR *he
         goto cleanup;
     }
 
-    /* Geometric growth keeps allocation and copying amortized linear in the
-     * response size instead of reallocating for every received block. */
+    if ( limit && lengthState == RAW_LENGTH_VALID && declared > limit )
+    {
+        hr = NEXUS_HTTP_BODY_LIMIT;
+        goto cleanup;
+    }
+
+    /* Unbounded callers retain geometric growth. For a bounded GET allocate
+     * at most limit+1 once, so two concurrent reads never realloc oversized
+     * buffers even when the server does not declare the payload size. */
     for ( ;; )
     {
         if ( !WinHttpQueryDataAvailable( request, &size ) ) goto error;
         if ( !size ) break;
         const SIZE_T used = *bufferSize;
+        if ( limit && size > limit - used )
+        {
+            hr = NEXUS_HTTP_BODY_LIMIT;
+            goto cleanup;
+        }
         if ( size > SIZE_MAX - used - 1 )
         {
             hr = E_OUTOFMEMORY;
@@ -303,7 +318,7 @@ HRESULT http_request_raw( const WCHAR *method, const WCHAR *url, const WCHAR *he
         }
         if ( used + size + 1 > capacity )
         {
-            SIZE_T grown = capacity ? capacity : 8192;
+            SIZE_T grown = limit ? limit + 1 : capacity ? capacity : 8192;
             while ( grown < used + size + 1 )
             {
                 if ( grown > ( SIZE_MAX - 1 ) / 2 )
@@ -350,6 +365,19 @@ cleanup:
     }
 
     return hr;
+}
+
+HRESULT http_request_raw( const WCHAR *method, const WCHAR *url, const WCHAR *headers, const void *body, DWORD bodySize,
+                          DWORD *status, BYTE **buffer, SIZE_T *bufferSize )
+{
+    return http_request_raw_impl( method, url, headers, body, bodySize, status, buffer, bufferSize, 0 );
+}
+
+HRESULT http_get_raw_bounded( const WCHAR *url, const WCHAR *headers, SIZE_T limit,
+                             DWORD *status, BYTE **buffer, SIZE_T *bufferSize )
+{
+    if ( !limit || limit == SIZE_MAX ) return E_INVALIDARG;
+    return http_request_raw_impl( L"GET", url, headers, nullptr, 0, status, buffer, bufferSize, limit );
 }
 
 #define encode_base64_( sfx, type, alph )                                                                              \

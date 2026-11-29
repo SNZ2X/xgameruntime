@@ -122,6 +122,83 @@ static HRESULT save_listing_complete( const char *response, UINT32 listed )
     return totals && total != listed ? invalid : S_OK;
 }
 
+/* A warm session skipped its initialization listing. Before any blob or
+ * manifest PUT, prove under the server lease that the container still has the
+ * baseline this snapshot was built on. An absent expected baseline is only
+ * accepted from a complete authoritative listing with a valid timestamp on
+ * the exact target container; unrelated atom entries need none. An existing
+ * cloud container is never overwritten merely because our local baseline is
+ * missing. A mismatch keeps the local dirty revision and defers to
+ * the existing cold reconciliation/conflict flow on a later cold start. */
+static HRESULT save_verify_remote_baseline( struct XGameSaveProvider *provider, const container_state *state )
+{
+    BYTE *buffer = NULL;
+    SIZE_T size = 0;
+    DWORD status = 0;
+    UINT listed = 0, found = 0;
+    const char *items;
+    char *match_time = NULL;
+    HRESULT hr;
+
+    if ( !provider->cloud ) return S_FALSE;
+    hr = cloud_request( provider, "GET", "", NULL, NULL, 0, &status, &buffer, &size );
+    if ( SUCCEEDED( hr ) && status == 404 )
+    {
+        free( buffer );
+        buffer = ( BYTE * )strdup( "{\"blobs\":[]}" );
+        size = buffer ? strlen( ( char * )buffer ) : 0;
+        status = 200;
+    }
+    if ( SUCCEEDED( hr ) && ( status != 200 || !buffer || !size || !save_json_object_complete( ( char * )buffer, size ) ||
+         !( items = json_find( ( char * )buffer, "blobs" ) ) || *items != '[' ) )
+        hr = E_FAIL;
+    if ( SUCCEEDED( hr ) )
+    {
+        for ( items = json_ws( items + 1 ); *items != ']'; )
+        {
+            const char *end = *items == '{' ? json_skip( items ) : NULL;
+            char *file = NULL, *time = NULL;
+            if ( !end || end <= items || end[-1] != '}' || !( file = json_find_string( items, "fileName" ) ) )
+            { hr = E_FAIL; break; }
+            listed++;
+            SIZE_T length = strlen( state->name );
+            if ( strlen( file ) == length + 10 && !strncmp( file, state->name, length ) &&
+                 !strcmp( file + length, ",savedgame" ) )
+            {
+                /* Only the target savedgame needs a timestamp. Unrelated
+                 * entries may be atom objects (for example "Other,binary"). */
+                time = json_find_string( items, "clientFileTime" );
+                if ( !time || !*time || !parse_iso_time( time ) )
+                {
+                    free( file ); free( time ); hr = E_FAIL; break;
+                }
+                if ( ++found != 1 || !( match_time = strdup( time ) ) )
+                {
+                    free( file ); free( time ); hr = found > 1 ? E_GS_CONTAINER_NOT_IN_SYNC : E_OUTOFMEMORY; break;
+                }
+            }
+            free( file ); free( time );
+            items = json_ws( end );
+            if ( *items == ',' && *json_ws( items + 1 ) == '{' ) items = json_ws( items + 1 );
+            else if ( *items != ']' ) { hr = E_FAIL; break; }
+        }
+        if ( SUCCEEDED( hr ) ) hr = save_listing_complete( ( char * )buffer, listed );
+        if ( SUCCEEDED( hr ) )
+        {
+            if ( state->remote[0] )
+            {
+                if ( found != 1 || !match_time || strcmp( match_time, state->remote ) )
+                    hr = E_GS_CONTAINER_NOT_IN_SYNC;
+            }
+            else if ( found )
+                hr = E_GS_CONTAINER_NOT_IN_SYNC;
+        }
+    }
+    free( match_time );
+    free( buffer );
+    return hr;
+}
+
 static HRESULT cloud_download( struct XGameSaveProvider *provider, const char *name, const char *display,
                                const char *remote_time, const container_state *expected = NULL, BOOL expected_exists = FALSE )
 {
@@ -153,7 +230,8 @@ static HRESULT cloud_download( struct XGameSaveProvider *provider, const char *n
     if ( !CreateDirectoryW( stage_wide, NULL ) ) return HRESULT_FROM_WIN32( GetLastError() );
     incoming.transport = provider->transport;
     incoming.user = provider->user;
-    incoming.auth = provider->auth;
+    incoming.auth = provider->auth ? strdup( provider->auth ) : NULL;
+    if ( provider->auth && !incoming.auth ) { hr = E_OUTOFMEMORY; goto done; }
     incoming.files = provider->files;
     strcpy( incoming.base, provider->base );
     hr = cloud_download_into( &incoming, name, display, remote_time );
@@ -195,6 +273,7 @@ static HRESULT cloud_download( struct XGameSaveProvider *provider, const char *n
      * are excluded by both providers' local/cloud enumeration rules. */
     }
 done:
+    free( incoming.auth );
     delete_directory( incoming.root );
     return hr;
 }

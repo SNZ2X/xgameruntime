@@ -157,7 +157,15 @@ static HRESULT resolve_cloud_conflict( XGameSaveProvider *provider, container_st
     local.files = cloud.files = current.files = provider->files;
     cloud.transport = current.transport = provider->transport;
     cloud.user = current.user = provider->user;
-    cloud.auth = current.auth = provider->auth;
+    /* Temporary providers must own their authorization: the long-lived
+     * session may refresh and free its cached blob while they are alive. */
+    cloud.auth = provider->auth ? strdup( provider->auth ) : NULL;
+    current.auth = provider->auth ? strdup( provider->auth ) : NULL;
+    if ( provider->auth && ( !cloud.auth || !current.auth ) )
+    {
+        free( cloud.auth ); free( current.auth );
+        return E_OUTOFMEMORY;
+    }
     strcpy( cloud.base, provider->base ); strcpy( current.base, provider->base );
 
     {
@@ -199,7 +207,7 @@ static HRESULT resolve_cloud_conflict( XGameSaveProvider *provider, container_st
               ( unsigned long long )state_total_size( &remote_state ), path_w );
     gate.release();
     choice = GetSaveTransport( provider ).ResolveConflict( text );
-    if ( FAILED( hr = gate.acquire() ) ) { free_state( &remote_state ); return hr; }
+    if ( FAILED( hr = gate.acquire() ) ) { free_state( &remote_state ); free( cloud.auth ); free( current.auth ); return hr; }
     if ( choice != SaveConflictChoice::Local && choice != SaveConflictChoice::Cloud )
     { hr = E_GS_CONTAINER_NOT_IN_SYNC; goto done; }
     /* Reacquire, then re-read the listing AND all bytes. A same-second cloud
@@ -223,6 +231,7 @@ static HRESULT resolve_cloud_conflict( XGameSaveProvider *provider, container_st
     if ( SUCCEEDED( hr ) && choice == SaveConflictChoice::Local ) hr = force_upload( provider, state );
 
 done:
+    free( cloud.auth ); free( current.auth );
     free_state( &remote_state );
     provider->session_lock = FALSE;
     if ( !original_session || FAILED( hr ) )

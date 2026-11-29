@@ -193,6 +193,16 @@ HRESULT WINAPI NexusRegisterCloudShutdown(nexus::CloudShutdownCallback callback,
 HRESULT WINAPI UninitializeApiImpl()
 {
     nexus::presence::Stop();
+    /* Explicit process shutdown is the only place that retires the persistent
+     * save sessions and joins their background workers. Not DllMain. A live
+     * handle or in-flight first open returns E_PENDING without freeing it; the
+     * registered provider callback and its error still run unchanged. */
+    HRESULT saves = nexus::DrainGameSaveSessions();
+    if ( FAILED( saves ) )
+    {
+        HRESULT cloud = nexus::DrainCloudShutdown();
+        return FAILED( cloud ) ? cloud : saves;
+    }
     return nexus::DrainCloudShutdown();
 }
 

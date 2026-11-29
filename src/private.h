@@ -94,6 +94,8 @@ BOOL xuser_is_current_user( XUserHandle user );
 HRESULT xuser_device_authorization( XUserHandle user, const char *relyingParty, char **auth );
 HRESULT xuser_signed_request( XUserHandle user, const char *method, const char *url, const char *auth, const char *extraHeaders,
     const void *body, DWORD bodySize, DWORD *status, BYTE **buffer, SIZE_T *bufferSize );
+HRESULT xuser_signed_get_bounded( XUserHandle user, const char *url, const char *auth, const char *extraHeaders,
+                                 SIZE_T limit, SRWLOCK *signatureLock, DWORD *status, BYTE **buffer, SIZE_T *bufferSize );
 void nexus_store_metadata(unsigned int api,HRESULT hr,unsigned int flags,const GUID *iid,const void *caller);
 #define NEXUS_STORE_META(api,hr,flags,iid) nexus_store_metadata(api,hr,flags,iid,__builtin_return_address(0))
 

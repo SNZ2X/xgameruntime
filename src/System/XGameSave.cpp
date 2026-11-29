@@ -28,6 +28,7 @@
 #include "../HttpClient.h"
 #include <cstdarg>
 #include <type_traits>
+#include <thread>
 
 #include <bcrypt.h>
 
@@ -67,7 +68,13 @@ static void SaveStatus( const char *format, ... )
 #define E_GS_UPDATE_TOO_BIG ( ( HRESULT )0x80830005 )
 
 #define SAVE_QUOTA ( 256 * 1024 * 1024 )
+/* Bounded process-lifetime session cache. A title normally needs one SCID per
+ * signed-in user; reaching the cap is reported instead of growing forever. */
+#define SAVE_MANAGED_SESSION_LIMIT 32
 static BOOL save_json_object_complete( const char *, SIZE_T );
+/* Test seam: proves the persistent worker outlives logical provider close and
+ * that explicit shutdown leaves none running. */
+static volatile LONG save_live_workers;
 
 struct blob_entry
 {
@@ -117,8 +124,23 @@ struct XGameSaveProvider
     CRITICAL_SECTION cloud_cs;
     HANDLE upload_event;
     HANDLE upload_thread;
+    HMODULE module_pin;
     BOOL upload_stopping;
     struct save_upload *uploads;
+    /* A managed session survives its logical provider handle. One canonical
+     * session per pinned user object + save root + SCID keeps a single worker
+     * and a single remote-auth state for the process lifetime. */
+    struct XGameSaveProvider *next;
+    BOOL managed;
+    /* Only ordinary configured AUTO blob providers get the warm baseline,
+     * auth-refresh and persistent-session behavior. */
+    BOOL managed_auto;
+    BOOL initializing;
+    volatile LONG needs_reconcile;
+    UINT32 logical_refs;
+    UINT64 xuid;
+    DWORD init_thread;
+    WCHAR canonical_root[4096];
 };
 
 static SaveConflictChoice show_save_conflict( const WCHAR *details );
@@ -135,6 +157,12 @@ public:
                            SIZE_T *size ) override
     {
         return xuser_signed_request( user, method, url, authorization, headers, body, bodySize, status, output, size );
+    }
+    bool SupportsBoundedAtomRead() const override { return true; }
+    HRESULT ReadAtomBounded( XUserHandle user, const char *url, const char *authorization, const char *headers,
+                             SIZE_T limit, SRWLOCK *signatureLock, DWORD *status, BYTE **output, SIZE_T *size ) override
+    {
+        return xuser_signed_get_bounded( user, url, authorization, headers, limit, signatureLock, status, output, size );
     }
     HRESULT DirectRequest( const WCHAR *method, const WCHAR *url, const WCHAR *headers, const void *body,
                            DWORD bodySize, DWORD *status, BYTE **output, SIZE_T *size ) override
@@ -875,9 +903,28 @@ static HRESULT enumerate_local( XGameSaveProvider *provider, container_callback 
     return hr;
 }
 
+/* XUser caches the device authorization for one hour. A long-lived managed
+ * session must refresh before every remote operation, otherwise autosaves
+ * silently start failing after the cached token expires. Serialized with the
+ * worker/delete paths by cloud_cs; warm open and local submit never call it. */
+static HRESULT save_refresh_authorization( struct XGameSaveProvider *provider )
+{
+    char *auth = NULL;
+    HRESULT hr;
+    if ( !provider->managed_auto || !provider->user ) return S_OK;
+    /* Serialize with the worker/delete paths. cloud_cs exists after the worker
+     * starts; cold initialization is single-threaded before that point. */
+    save_cs_lock cloud( provider->upload_thread ? &provider->cloud_cs : NULL );
+    hr = GetSaveTransport( provider ).Authorization( provider->user, "http://xboxlive.com", &auth );
+    if ( FAILED( hr ) ) { free( auth ); return hr; }
+    free( provider->auth );
+    provider->auth = auth;
+    return S_OK;
+}
+
 static HRESULT cloud_request( struct XGameSaveProvider *provider, const char *method, const char *path,
                               const char *extraHeaders, const void *body, DWORD bodySize, DWORD *status, BYTE **buffer,
-                              SIZE_T *bufferSize )
+                              SIZE_T *bufferSize, SIZE_T limit = 0, SRWLOCK *signatureLock = nullptr )
 {
     char url[2048], headers[1024];
     HRESULT hr;
@@ -885,9 +932,11 @@ static HRESULT cloud_request( struct XGameSaveProvider *provider, const char *me
     snprintf( url, sizeof( url ), "%s%s", provider->base, path );
     snprintf( headers, sizeof( headers ), "x-xbl-contract-version: 107\r\nx-xbl-pfn: %s\r\n%s",
               GetSavePackageFamilyName(), extraHeaders ? extraHeaders : "" );
-    hr = GetSaveTransport( provider )
-             .SignedRequest( provider->user, method, url, provider->auth, headers, body, bodySize, status, buffer,
-                             bufferSize );
+    auto &transport = GetSaveTransport( provider );
+    hr = limit ? transport.ReadAtomBounded( provider->user, url, provider->auth, headers, limit, signatureLock,
+                                            status, buffer, bufferSize )
+               : transport.SignedRequest( provider->user, method, url, provider->auth, headers, body, bodySize,
+                                          status, buffer, bufferSize );
 
     if ( SUCCEEDED( hr ) && *status >= 400 ) WARN( "save request failed with status %lu\n", *status );
     return hr;
@@ -985,6 +1034,7 @@ static BOOL cloud_lock( struct XGameSaveProvider *provider )
     HRESULT hr;
 
     if ( provider->session_lock && provider->locked ) return TRUE;
+    if ( FAILED( save_refresh_authorization( provider ) ) ) return FALSE;
     provider->locked = FALSE;
     /* The neutral label is chosen before encoding, so it is encoded like any
      * other value and the query never carries a literal space. */
@@ -996,7 +1046,14 @@ static BOOL cloud_lock( struct XGameSaveProvider *provider )
     if ( FAILED( hr ) ) return FALSE;
     if ( status == 200 || status == 201 )
     {
-        if ( ( quota = json_find( ( char * )buffer, "quotaBytes" ) ) ) provider->quota = _strtoi64( quota, NULL, 10 );
+        if ( ( quota = json_find( ( char * )buffer, "quotaBytes" ) ) )
+        {
+            /* The quota reader holds provider->cs. Keep the writer consistent
+             * with it instead of racing a long-lived background lock. */
+            EnterCriticalSection( &provider->cs );
+            provider->quota = _strtoi64( quota, NULL, 10 );
+            LeaveCriticalSection( &provider->cs );
+        }
         provider->locked = TRUE;
     }
     else
@@ -1007,15 +1064,18 @@ static BOOL cloud_lock( struct XGameSaveProvider *provider )
 
 static HRESULT cloud_unlock( struct XGameSaveProvider *provider, BOOL uploaded )
 {
-    save_remote_lock gate( provider );
-    if ( FAILED( gate.status ) ) return gate.status;
     SIZE_T size = 0;
     BYTE *buffer = NULL;
     DWORD status = 0;
     HRESULT hr;
 
     if ( uploaded ) provider->session_uploaded = TRUE;
+    /* No lease means no remote gate and no HTTP. Ordinary provider close must
+     * stay local when the session never acquired a server lease. */
     if ( !provider->locked || provider->session_lock ) return S_OK;
+    save_remote_lock gate( provider );
+    if ( FAILED( gate.status ) ) return gate.status;
+    if ( FAILED( hr = save_refresh_authorization( provider ) ) ) return hr;
     hr = cloud_request( provider, "DELETE",
                         provider->session_uploaded ? "/lock?newSavesUploaded=true" : "/lock?newSavesUploaded=false",
                         NULL, NULL, 0, &status, &buffer, &size );
@@ -1038,13 +1098,109 @@ static void cloud_disable( struct XGameSaveProvider *provider )
     ERR( "cloud saves disabled for this session, continuing with local saves only.\n" );
 }
 
+struct downloaded_atom
+{
+    HRESULT hr{ E_FAIL };
+    BYTE *data{};
+    SIZE_T size{};
+    downloaded_atom() = default;
+    downloaded_atom( const downloaded_atom & ) = delete;
+    ~downloaded_atom() { free( data ); }
+};
+
+static void fetch_save_atom( XGameSaveProvider *provider, const blob_entry &entry, downloaded_atom &result,
+                             SIZE_T limit = 0, SRWLOCK *signatureLock = nullptr )
+{
+    char path[sizeof( entry.atom ) + 1];
+    DWORD status = 0;
+    snprintf( path, sizeof( path ), "/%s", entry.atom );
+    result.hr = cloud_request( provider, "GET", path, nullptr, nullptr, 0, &status, &result.data, &result.size,
+                               limit, signatureLock );
+    if ( SUCCEEDED( result.hr ) && status != 200 ) result.hr = E_FAIL;
+}
+
+static HRESULT stage_save_atom( XGameSaveProvider *provider, const char *name, blob_entry &entry,
+                               downloaded_atom &result )
+{
+    char blob[2048];
+    if ( FAILED( result.hr ) ) return result.hr;
+    if ( result.size > UINT_MAX ) return E_GS_UPDATE_TOO_BIG;
+    if ( !blob_path( provider, name, entry.name, blob, sizeof( blob ) ) ) return E_OUTOFMEMORY;
+    HRESULT hr = write_file( blob, result.data, result.size );
+    if ( SUCCEEDED( hr ) ) entry.size = result.size;
+    free( result.data );
+    result.data = nullptr;
+    return hr;
+}
+
+static HRESULT download_save_atoms( XGameSaveProvider *provider, container_state &state )
+{
+    constexpr SIZE_T pairBodyLimit = 8 * 1024 * 1024;
+    bool parallel = GetSaveTransport( provider ).SupportsBoundedAtomRead();
+    for ( UINT32 i = 0; i < state.count; )
+    {
+        if ( !parallel || i + 1 == state.count )
+        {
+            downloaded_atom atom;
+            fetch_save_atom( provider, state.blobs[i], atom );
+            HRESULT hr = stage_save_atom( provider, state.name, state.blobs[i], atom );
+            if ( FAILED( hr ) ) return hr;
+            ++i;
+            continue;
+        }
+
+        downloaded_atom pair[2];
+        SRWLOCK signing = SRWLOCK_INIT;
+        std::thread other;
+        try
+        {
+            other = std::thread( [&] { fetch_save_atom( provider, state.blobs[i + 1], pair[1], pairBodyLimit, &signing ); } );
+        }
+        catch ( const std::system_error & ) { parallel = false; }
+        catch ( const std::bad_alloc & ) { parallel = false; }
+        if ( !other.joinable() ) continue;
+        fetch_save_atom( provider, state.blobs[i], pair[0], pairBodyLimit, &signing );
+        other.join();
+
+        /* Finished reads are owned by this thread. A real network error in
+         * either slot takes precedence over a local size limit in the other. */
+        for ( const auto &atom : pair )
+            if ( FAILED( atom.hr ) && atom.hr != NEXUS_HTTP_BODY_LIMIT ) return atom.hr;
+
+        for ( unsigned j = 0; j < 2; ++j )
+        {
+            if ( pair[j].hr == NEXUS_HTTP_BODY_LIMIT )
+            {
+                parallel = false;
+                free( pair[j].data );
+                pair[j].data = nullptr;
+                continue;
+            }
+            HRESULT hr = stage_save_atom( provider, state.name, state.blobs[i + j], pair[j] );
+            if ( FAILED( hr ) ) return hr;
+        }
+        /* All bounded buffers are released before falling back. Do not fetch a
+         * successful sibling again; only the complete container is published. */
+        for ( unsigned j = 0; j < 2; ++j )
+        {
+            if ( pair[j].hr != NEXUS_HTTP_BODY_LIMIT ) continue;
+            downloaded_atom atom;
+            fetch_save_atom( provider, state.blobs[i + j], atom );
+            HRESULT hr = stage_save_atom( provider, state.name, state.blobs[i + j], atom );
+            if ( FAILED( hr ) ) return hr;
+        }
+        i += 2;
+    }
+    return S_OK;
+}
+
 static HRESULT cloud_download_into( struct XGameSaveProvider *provider, const char *name, const char *display,
                                     const char *remoteTime )
 {
     struct container_state state = { 0 };
-    char path[1024], dir[2048], blob[2048], *enc, *key;
-    SIZE_T size, dataSize;
-    BYTE *buffer, *data;
+    char path[1024], dir[2048], *enc, *key;
+    SIZE_T size;
+    BYTE *buffer;
     const char *atoms, *value;
     DWORD status;
     HRESULT hr;
@@ -1089,26 +1245,7 @@ static HRESULT cloud_download_into( struct XGameSaveProvider *provider, const ch
             hr = E_OUTOFMEMORY;
             break;
         }
-        snprintf( path, sizeof( path ), "/%s", atom );
-        data = NULL;
-        dataSize = 0;
-        if ( SUCCEEDED( hr = cloud_request( provider, "GET", path, NULL, NULL, 0, &status, &data, &dataSize ) ) &&
-             status == 200 )
-        {
-            if ( dataSize > UINT_MAX )
-                hr = E_GS_UPDATE_TOO_BIG;
-            else if ( !blob_path( provider, name, key, blob, sizeof( blob ) ) )
-                hr = E_OUTOFMEMORY;
-            else
-            {
-                hr = write_file( blob, data, dataSize );
-                entry->size = dataSize;
-                lstrcpynA( entry->atom, atom, sizeof( entry->atom ) );
-            }
-        }
-        else if ( SUCCEEDED( hr ) )
-            hr = E_FAIL;
-        free( data );
+        lstrcpynA( entry->atom, atom, sizeof( entry->atom ) );
         free( atom );
         free( key );
     }
@@ -1118,6 +1255,7 @@ static HRESULT cloud_download_into( struct XGameSaveProvider *provider, const ch
     if ( *value == '{' ) value = json_ws( value + 1 );
     if ( SUCCEEDED( hr ) && *value != '}' ) hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
     free( buffer );
+    if ( SUCCEEDED( hr ) ) hr = download_save_atoms( provider, state );
     if ( SUCCEEDED( hr ) ) hr = save_state( provider, &state );
 
     free_state( &state );
@@ -1248,7 +1386,7 @@ static HRESULT record_cloud_commit( struct XGameSaveProvider *provider, const st
 }
 
 static HRESULT cloud_upload_data( struct XGameSaveProvider *provider, struct container_state *state, BYTE **snapshot,
-                                  SIZE_T *snapshot_sizes )
+                                  SIZE_T *snapshot_sizes, BOOL verify_baseline = TRUE )
 {
     char path[2048], blob[2048], timestamp[48], *enc, *encDisplay, *json, *p;
     SIZE_T size, jsonSize = 32;
@@ -1259,6 +1397,7 @@ static HRESULT cloud_upload_data( struct XGameSaveProvider *provider, struct con
     if ( !provider->cloud ) return S_FALSE;
     save_remote_lock remote( provider );
     if ( FAILED( remote.status ) ) return remote.status;
+    if ( FAILED( hr = save_refresh_authorization( provider ) ) ) return hr;
     {
         save_cs_lock local( &provider->cs ); save_root_lock lock( provider );
         if ( FAILED( lock.status ) ) return lock.status;
@@ -1272,6 +1411,21 @@ static HRESULT cloud_upload_data( struct XGameSaveProvider *provider, struct con
         free_state( &current ); if ( FAILED( hr ) ) return hr;
     }
     if ( !cloud_lock( provider ) ) return E_FAIL;
+    if ( verify_baseline && provider->managed_auto )
+    {
+        hr = save_verify_remote_baseline( provider, state );
+        if ( FAILED( hr ) )
+        {
+            if ( hr == E_GS_CONTAINER_NOT_IN_SYNC )
+            {
+                InterlockedExchange( &provider->needs_reconcile, TRUE );
+                WARN( "remote baseline changed or is not authoritative; local dirty save retained for cold "
+                      "reconciliation at next start.\n" );
+            }
+            cloud_unlock( provider, FALSE );
+            return hr;
+        }
+    }
 
     for ( UINT32 i = 0; i < state->count && SUCCEEDED( hr ); i++ )
     {
@@ -1365,7 +1519,8 @@ static HRESULT cloud_upload_data( struct XGameSaveProvider *provider, struct con
 
 static struct save_upload *snapshot_upload( XGameSaveProvider *, const char * );
 static void free_upload( save_upload * );
-static HRESULT cloud_upload( struct XGameSaveProvider *provider, struct container_state *state )
+static HRESULT cloud_upload( struct XGameSaveProvider *provider, struct container_state *state,
+                             BOOL verify_baseline = TRUE )
 {
     save_cs_lock cloud( provider->upload_thread ? &provider->cloud_cs : NULL );
     save_remote_lock gate( provider );
@@ -1384,7 +1539,7 @@ static HRESULT cloud_upload( struct XGameSaveProvider *provider, struct containe
         upload = snapshot_upload( provider, state->name );
     }
     if ( !upload ) return E_OUTOFMEMORY;
-    HRESULT hr = cloud_upload_data( provider, &upload->state, upload->data, upload->sizes );
+    HRESULT hr = cloud_upload_data( provider, &upload->state, upload->data, upload->sizes, verify_baseline );
     if ( SUCCEEDED( hr ) )
     {
         free_state( state ); *state = upload->state;
@@ -1469,6 +1624,14 @@ static void queue_upload( struct XGameSaveProvider *provider, const char *name )
 {
     struct save_upload *upload, **tail;
     cancel_pending_upload( provider, name );
+    /* A warm upload already observed an authoritative remote mismatch. The
+     * local index stays dirty and durable, but this session performs no more
+     * blind uploads; the cold start conflict flow owns the reconciliation. */
+    if ( provider->needs_reconcile )
+    {
+        WARN( "cloud upload deferred until cold reconciliation; dirty save retained.\n" );
+        return;
+    }
     if ( !( upload = snapshot_upload( provider, name ) ) )
     {
         WARN( "cannot snapshot cloud upload; durable dirty index retained for retry.\n" );
@@ -1483,11 +1646,18 @@ static void queue_upload( struct XGameSaveProvider *provider, const char *name )
 static DWORD WINAPI upload_worker( void *context )
 {
     struct XGameSaveProvider *provider = static_cast<XGameSaveProvider *>( context );
+    /* Initialization pins the module before CreateThread so a logical close
+     * that frees the library cannot leave a pending thread entry pointing into
+     * unloaded code. Test/unmanaged workers fall back to pinning here. */
+    HMODULE module = provider->module_pin;
+    if ( !module )
+        GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<const WCHAR *>( &upload_worker ),
+                            &module );
+    InterlockedIncrement( &save_live_workers );
     HRESULT com = CoInitializeEx( NULL, COINIT_MULTITHREADED );
     for ( ;; )
     {
         struct save_upload *upload;
-        struct container_state current;
         BOOL stopping;
         HRESULT hr;
         WaitForSingleObject( provider->upload_event, INFINITE );
@@ -1506,18 +1676,37 @@ static DWORD WINAPI upload_worker( void *context )
                 if ( stopping ) goto done;
                 break;
             }
+            if ( provider->needs_reconcile )
+            {
+                /* Never blind-overwrite a remote revision changed by another
+                 * device. The dirty snapshot remains on disk for the cold
+                 * reconciliation path; do not retry here. */
+                free_upload( upload );
+                continue;
+            }
             hr = FAILED( gate.status ) ? gate.status :
                  cloud_upload_data( provider, &upload->state, upload->data, upload->sizes );
-            if ( FAILED( hr ) ) WARN( "background upload failed, hr %#lx; dirty save retained for retry.\n", hr );
+            if ( FAILED( hr ) )
+            {
+                if ( hr == E_GS_CONTAINER_NOT_IN_SYNC )
+                    SaveStatus( "background upload skipped: superseded snapshot or changed remote baseline; dirty save "
+                                "retained.\n" );
+                else
+                    WARN( "background upload failed, hr %#lx; dirty save retained for retry at the next submit or "
+                          "explicit shutdown.\n", hr );
+            }
             free_upload( upload );
         }
     }
 done:
     if ( SUCCEEDED( com ) ) CoUninitialize();
+    InterlockedDecrement( &save_live_workers );
+    if ( module ) FreeLibraryAndExitThread( module, 0 );
     return 0;
 }
 
-static HRESULT cloud_delete( struct XGameSaveProvider *provider, const char *name )
+static HRESULT cloud_delete( struct XGameSaveProvider *provider, const char *name,
+                             const container_state *expected, BOOL expected_exists )
 {
     save_remote_lock gate( provider );
     if ( FAILED( gate.status ) ) return gate.status;
@@ -1537,6 +1726,28 @@ static HRESULT cloud_delete( struct XGameSaveProvider *provider, const char *nam
     {
         free( enc );
         return E_FAIL;
+    }
+    /* A managed warm session may have skipped its initial listing. Prove the
+     * authoritative baseline under the lease before removing a container that
+     * another device changed or created. Older force/files paths retain their
+     * previous explicit-delete behavior. */
+    if ( provider->managed_auto )
+    {
+        container_state absent{};
+        const container_state *baseline = expected;
+        if ( !expected_exists )
+        {
+            absent.name = const_cast<char *>( name );
+            baseline = &absent;
+        }
+        hr = save_verify_remote_baseline( provider, baseline );
+        if ( FAILED( hr ) )
+        {
+            free( enc );
+            cloud_unlock( provider, FALSE );
+            WARN( "cloud delete skipped: remote baseline is not the expected one, hr %#lx.\n", hr );
+            return hr;
+        }
     }
     snprintf( path, sizeof( path ), "/%s,savedgame", enc );
     free( enc );
@@ -1627,7 +1838,7 @@ static HRESULT force_upload( struct XGameSaveProvider *provider, struct containe
         state->dirty = TRUE; state->revision++;
         if ( FAILED( hr = save_state( provider, state ) ) ) return hr;
     }
-    HRESULT hr = cloud_upload( provider, state );
+    HRESULT hr = cloud_upload( provider, state, FALSE );
     if ( SUCCEEDED( hr ) ) provider->uploaded++;
     return hr;
 }
@@ -1830,79 +2041,278 @@ done:
     return hr;
 }
 
-static HRESULT initialize_provider( XUserHandle user, const char *configurationId, XGameSaveProviderHandle *out )
+/* One managed session per pinned user object, canonical save root and SCID.
+ * Repeated game opens reuse the already initialized cloud state, one worker
+ * and one auth/lease state; only the first open performs cold reconciliation.
+ * Explicit runtime shutdown is the only owner that drains and frees it. */
+static SRWLOCK save_sessions_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE save_sessions_changed = CONDITION_VARIABLE_INIT;
+static struct XGameSaveProvider *save_sessions;
+static BOOL save_sessions_draining;
+
+/* On success the provider owns the duplicated user reference. On failure the
+ * caller retains ownership and must close it. */
+static XGameSaveProvider *save_provider_alloc( XUserHandle user, UINT64 xuid, const char *configurationId,
+                                               const char *root_override, SaveTransport *transport )
 {
     struct XGameSaveProvider *provider;
     char localAppData[2048], scid[128];
-    UINT64 xuid;
-    HRESULT hr;
-
-    if ( !user || !configurationId || !out ) return E_INVALIDARG;
+    if ( !user || !configurationId ) return NULL;
     if ( !( provider =
                 static_cast<std::remove_reference_t<decltype( provider )>>( calloc( 1, sizeof( *provider ) ) ) ) )
-        return E_OUTOFMEMORY;
-    InitializeCriticalSection( &provider->cs );
+        return NULL;
+    provider->transport = transport;
+    provider->user = user; /* Ownership of this duplicate transfers here. */
     provider->quota = SAVE_QUOTA;
-    if ( FAILED( hr = ( x_user_impl )->XUserDuplicateHandle( user, &provider->user ) ) ||
-         !( provider->scid = strdup( configurationId ) ) )
-    {
-        DeleteCriticalSection( &provider->cs );
-        free( provider );
-        return FAILED( hr ) ? hr : E_OUTOFMEMORY;
-    }
-    xuid = xuser_get_xuid( user );
+    provider->xuid = xuid;
+    InitializeCriticalSection( &provider->cs );
     lstrcpynA( scid, configurationId, sizeof( scid ) );
     for ( char *p = scid; *p; p++ )
         if ( !isalnum( ( BYTE )*p ) && *p != '-' ) *p = '_';
-    if ( !GetEnvironmentVariableA( "LOCALAPPDATA", localAppData, sizeof( localAppData ) ) )
-        strcpy( localAppData, "C:\\users\\Public\\AppData\\Local" );
-    snprintf( provider->root, sizeof( provider->root ), "%s\\XodusGameSave\\%I64u\\%s", localAppData, xuid, scid );
-    create_directories( provider->root );
-    snprintf( provider->base, sizeof( provider->base ),
-              "https://titlestorage.xboxlive.com/connectedstorage/users/xuid(%I64u)/scids/%s", xuid, configurationId );
-
-    provider->cloud = GetSavePackageFamilyName() != NULL;
-    if ( provider->cloud )
+    if ( root_override )
+        lstrcpynA( provider->root, root_override, sizeof( provider->root ) );
+    else
     {
-        hr = cloud_sync( provider );
+        if ( !GetEnvironmentVariableA( "LOCALAPPDATA", localAppData, sizeof( localAppData ) ) )
+            strcpy( localAppData, "C:\\users\\Public\\AppData\\Local" );
+        snprintf( provider->root, sizeof( provider->root ), "%s\\XodusGameSave\\%I64u\\%s", localAppData, xuid,
+                  scid );
+    }
+    provider->scid = strdup( configurationId );
+    if ( !provider->scid ) goto failed;
+    snprintf( provider->base, sizeof( provider->base ),
+              "https://titlestorage.xboxlive.com/connectedstorage/users/xuid(%I64u)/scids/%s", xuid,
+              configurationId );
+    create_directories( provider->root );
+    if ( FAILED( save_canonical_root( provider->root, provider->canonical_root ) ) &&
+         !MultiByteToWideChar( CP_UTF8, 0, provider->root, -1, provider->canonical_root,
+                               ARRAY_SIZE( provider->canonical_root ) ) )
+        goto failed;
+    return provider;
+failed:
+    DeleteCriticalSection( &provider->cs );
+    free( provider->scid );
+    free( provider );
+    return NULL;
+}
+
+/* An unpublished candidate never owns a worker, cloud lock or auth blob. */
+static void save_provider_discard( XGameSaveProvider *provider )
+{
+    if ( !provider ) return;
+    if ( provider->user ) GetSaveTransport( provider ).CloseUser( provider->user );
+    DeleteCriticalSection( &provider->cs );
+    free( provider->scid );
+    free( provider );
+}
+
+/* Claim one logical open. A concurrent first open waits on the registry
+ * condition until the in-flight cold initialization publishes. Reentrancy from
+ * the same thread (for example a conflict UI callback) cannot wait on itself
+ * and receives the unpublished local-only candidate instead. */
+static HRESULT save_session_open( XGameSaveProvider *candidate, BOOL *created, BOOL *reentrant,
+                                  XGameSaveProvider **out )
+{
+    if ( !candidate || !created || !reentrant || !out ) return E_INVALIDARG;
+    *created = FALSE;
+    *reentrant = FALSE;
+    for ( ;; )
+    {
+        XGameSaveProvider *entry;
+        UINT32 count = 0;
+        AcquireSRWLockExclusive( &save_sessions_lock );
+        if ( save_sessions_draining )
+        {
+            ReleaseSRWLockExclusive( &save_sessions_lock );
+            return E_PENDING;
+        }
+        for ( entry = save_sessions; entry; entry = entry->next )
+        {
+            count++;
+            if ( entry->user == candidate->user && entry->xuid == candidate->xuid && entry->scid &&
+                 !strcmp( entry->scid, candidate->scid ) &&
+                 !wcscmp( entry->canonical_root, candidate->canonical_root ) )
+                break;
+        }
+        if ( entry )
+        {
+            if ( entry->initializing )
+            {
+                if ( entry->init_thread == GetCurrentThreadId() )
+                {
+                    ReleaseSRWLockExclusive( &save_sessions_lock );
+                    *reentrant = TRUE;
+                    *out = candidate;
+                    return S_OK;
+                }
+                /* No reference pins entry while the condition wait releases
+                 * the lock. The owner can publish, close and drain it before
+                 * this waiter wakes. Always look the key up again. */
+                BOOL woke = SleepConditionVariableSRW( &save_sessions_changed, &save_sessions_lock, INFINITE, 0 );
+                DWORD error = woke ? ERROR_SUCCESS : GetLastError();
+                ReleaseSRWLockExclusive( &save_sessions_lock );
+                if ( !woke ) return HRESULT_FROM_WIN32( error );
+                continue;
+            }
+            entry->logical_refs++;
+            ReleaseSRWLockExclusive( &save_sessions_lock );
+            save_provider_discard( candidate );
+            *out = entry;
+            return S_OK;
+        }
+        if ( count >= SAVE_MANAGED_SESSION_LIMIT )
+        {
+            ReleaseSRWLockExclusive( &save_sessions_lock );
+            WARN( "managed save session limit (%u) reached; refusing another key.\n", SAVE_MANAGED_SESSION_LIMIT );
+            return HRESULT_FROM_WIN32( ERROR_TOO_MANY_OPEN_FILES );
+        }
+        candidate->managed = TRUE;
+        candidate->initializing = TRUE;
+        candidate->init_thread = GetCurrentThreadId();
+        candidate->logical_refs = 1;
+        candidate->next = save_sessions;
+        save_sessions = candidate;
+        ReleaseSRWLockExclusive( &save_sessions_lock );
+        *created = TRUE;
+        *out = candidate;
+        return S_OK;
+    }
+}
+
+static void save_session_publish( XGameSaveProvider *provider )
+{
+    AcquireSRWLockExclusive( &save_sessions_lock );
+    provider->initializing = FALSE;
+    WakeAllConditionVariable( &save_sessions_changed );
+    ReleaseSRWLockExclusive( &save_sessions_lock );
+}
+
+/* Cold synchronization and background worker startup, shared by the managed
+ * AUTO path and the independent explicit force/download/local providers. */
+static void destroy_provider( struct XGameSaveProvider *provider );
+static HRESULT start_cloud_provider( XGameSaveProvider *provider, BOOL fallback_local )
+{
+    HRESULT hr;
+    if ( !provider->cloud ) return S_OK;
+    hr = cloud_sync( provider );
+    if ( FAILED( hr ) )
+    {
+        ERR( "cloud sync failed, hr %#lx; local saves only for this session.\n", hr );
+        if ( provider->locked ) cloud_unlock( provider, FALSE );
+        cloud_disable( provider );
+        return S_OK;
+    }
+
+    InitializeCriticalSection( &provider->cloud_cs );
+    provider->upload_event = CreateEventW( NULL, FALSE, FALSE, NULL );
+    if ( provider->upload_event )
+    {
+        /* Pin before CreateThread: a logical close may unload the library while
+         * the thread entry is still pending. Never spawn an unpinned worker. */
+        if ( !GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                                  reinterpret_cast<const WCHAR *>( &upload_worker ), &provider->module_pin ) )
+        {
+            provider->module_pin = NULL;
+            hr = HRESULT_FROM_WIN32( GetLastError() );
+        }
+        else
+        {
+            provider->upload_thread = CreateThread( NULL, 0, upload_worker, provider, 0, NULL );
+            if ( !provider->upload_thread ) hr = HRESULT_FROM_WIN32( GetLastError() );
+        }
+    }
+    else
+        hr = HRESULT_FROM_WIN32( GetLastError() );
+    if ( provider->upload_thread ) return S_OK;
+
+    ERR( "cloud worker unavailable, hr %#lx; local saves only for this session.\n", hr );
+    if ( provider->upload_event ) { CloseHandle( provider->upload_event ); provider->upload_event = NULL; }
+    if ( provider->module_pin ) { FreeLibrary( provider->module_pin ); provider->module_pin = NULL; }
+    if ( provider->locked ) cloud_unlock( provider, FALSE );
+    DeleteCriticalSection( &provider->cloud_cs );
+    if ( fallback_local )
+    {
+        cloud_disable( provider );
+        return S_OK;
+    }
+    return FAILED( hr ) ? hr : E_FAIL;
+}
+
+static HRESULT initialize_provider( XUserHandle user, const char *configurationId, XGameSaveProviderHandle *out,
+                                    SaveTransport *transport = NULL )
+{
+    struct XGameSaveProvider *candidate, *provider;
+    XUserHandle duplicated = NULL;
+    BOOL created = FALSE, reentrant = FALSE;
+    HRESULT hr;
+    if ( !user || !configurationId || !out ) return E_INVALIDARG;
+    const BOOL cloud = GetSavePackageFamilyName() != NULL;
+    const BOOL managed = cloud && sync_mode() == SYNC_AUTO;
+    if ( FAILED( hr = ( x_user_impl )->XUserDuplicateHandle( user, &duplicated ) ) ) return hr;
+    candidate = save_provider_alloc( duplicated, xuser_get_xuid( user ), configurationId, NULL, transport );
+    if ( !candidate )
+    {
+        ( x_user_impl )->XUserCloseHandle( duplicated );
+        return E_OUTOFMEMORY;
+    }
+
+    candidate->cloud = cloud;
+    if ( !managed )
+    {
+        /* Explicit force/download and unconfigured local-only providers keep
+         * the previous independent lifetime/close behavior. */
+        hr = start_cloud_provider( candidate, FALSE );
         if ( FAILED( hr ) )
         {
-            ERR( "cloud sync failed, hr %#lx.\n", hr );
-            cloud_disable( provider );
-        }
-    }
-
-    if ( provider->cloud )
-    {
-        InitializeCriticalSection( &provider->cloud_cs );
-        provider->upload_event = CreateEventW( NULL, FALSE, FALSE, NULL );
-        if ( provider->upload_event )
-            provider->upload_thread = CreateThread( NULL, 0, upload_worker, provider, 0, NULL );
-        if ( !provider->upload_thread )
-        {
-            hr = HRESULT_FROM_WIN32( GetLastError() );
-            if ( provider->upload_event ) CloseHandle( provider->upload_event );
-            DeleteCriticalSection( &provider->cloud_cs );
-            cloud_unlock( provider, FALSE );
-            GetSaveTransport( provider ).CloseUser( provider->user );
-            DeleteCriticalSection( &provider->cs );
-            free( provider->auth );
-            free( provider->scid );
-            free( provider );
+            destroy_provider( candidate );
             return hr;
         }
+        if ( GetEnvironmentVariableA( "XODUS_SAVE_SYNC", NULL, 0 ) )
+            SaveStatus( "xodus-savesync: cloud %d downloaded %u uploaded %u\n", candidate->cloud,
+                        candidate->downloaded, candidate->uploaded );
+        *out = candidate;
+        return S_OK;
     }
 
+    candidate->managed_auto = TRUE;
+    if ( FAILED( hr = save_session_open( candidate, &created, &reentrant, &provider ) ) )
+    {
+        save_provider_discard( candidate );
+        return hr;
+    }
+    if ( reentrant )
+    {
+        /* Same-thread reentry while cold synchronization/conflict UI is still
+         * on the stack: expose a local-only, unregistered provider so the
+         * callback cannot deadlock and cannot race the cold cloud state. */
+        provider->managed = FALSE;
+        provider->managed_auto = FALSE;
+        provider->initializing = FALSE;
+        provider->cloud = FALSE;
+        *out = provider;
+        return S_OK;
+    }
+    if ( !created )
+    {
+        *out = provider;
+        return S_OK;
+    }
+
+    hr = start_cloud_provider( provider, TRUE );
     if ( GetEnvironmentVariableA( "XODUS_SAVE_SYNC", NULL, 0 ) )
         SaveStatus( "xodus-savesync: cloud %d downloaded %u uploaded %u\n", provider->cloud, provider->downloaded,
                     provider->uploaded );
+    save_session_publish( provider );
     *out = provider;
-    return S_OK;
+    return FAILED( hr ) ? hr : S_OK;
 }
 
 static BOOL flush_dirty_upload( struct XGameSaveProvider *provider, const char *name, void *context )
 {
     struct container_state state;
+    /* A warm baseline mismatch already decided that this session must not
+     * upload; the next cold start owns reconciliation. */
+    if ( provider->needs_reconcile ) return TRUE;
     HRESULT hr = load_state( provider, name, &state );
     if ( SUCCEEDED( hr ) && state.dirty )
     {
@@ -1913,7 +2323,9 @@ static BOOL flush_dirty_upload( struct XGameSaveProvider *provider, const char *
     return TRUE;
 }
 
-static void close_provider( struct XGameSaveProvider *provider )
+/* Explicit runtime shutdown only. Stop and join the persistent worker, make one
+ * final durable-dirty attempt and release every owned user/module/lock/handle. */
+static void destroy_provider( struct XGameSaveProvider *provider )
 {
     if ( !provider ) return;
     if ( provider->upload_thread )
@@ -1922,22 +2334,97 @@ static void close_provider( struct XGameSaveProvider *provider )
         provider->upload_stopping = TRUE;
         SetEvent( provider->upload_event );
         LeaveCriticalSection( &provider->cs );
-        /* Keep the user, provider and remote session alive until all queued
-         * snapshots finish. Abrupt process termination is not a cloud ack. */
         WaitForSingleObject( provider->upload_thread, INFINITE );
-        /* Includes snapshots that could not be allocated and genuine upload
-         * failures. One final attempt, never a busy retry loop. */
         enumerate_local( provider, flush_dirty_upload, NULL );
         CloseHandle( provider->upload_thread );
         CloseHandle( provider->upload_event );
+        /* No worker remains, so a later auth refresh must not touch cloud_cs. */
+        provider->upload_thread = NULL;
+        provider->upload_event = NULL;
         DeleteCriticalSection( &provider->cloud_cs );
     }
     cloud_unlock( provider, FALSE );
-    GetSaveTransport( provider ).CloseUser( provider->user );
+    if ( provider->user ) GetSaveTransport( provider ).CloseUser( provider->user );
     DeleteCriticalSection( &provider->cs );
     free( provider->auth );
     free( provider->scid );
     free( provider );
+}
+
+/* Logical close: decrement the open count, never join, flush, take the remote
+ * gate or perform HTTP. The session, its user reference and its worker stay
+ * alive until explicit runtime shutdown or the process exits. Callers must
+ * stop provider API calls before that explicit shutdown retires the session. */
+static void close_provider( struct XGameSaveProvider *provider )
+{
+    BOOL idle = FALSE;
+    if ( !provider ) return;
+    if ( !provider->managed )
+    {
+        destroy_provider( provider );
+        return;
+    }
+    AcquireSRWLockExclusive( &save_sessions_lock );
+    if ( provider->logical_refs )
+    {
+        provider->logical_refs--;
+        idle = !provider->logical_refs;
+    }
+    ReleaseSRWLockExclusive( &save_sessions_lock );
+    if ( idle )
+        SaveStatus( "nexus-saves: logical session closed; background upload state retained until shutdown.\n" );
+}
+
+/* Retire every managed session. Explicit shutdown never frees a provider that
+ * a caller can still reach: live logical handles or an in-flight first open
+ * make the drain fail non-destructively with E_PENDING. No DllMain path calls
+ * this, and no polling wait hides a broken owner. */
+static HRESULT drain_game_save_sessions( void )
+{
+    struct XGameSaveProvider *list, *provider, *next;
+    AcquireSRWLockExclusive( &save_sessions_lock );
+    if ( save_sessions_draining )
+    {
+        ReleaseSRWLockExclusive( &save_sessions_lock );
+        return E_PENDING;
+    }
+    for ( provider = save_sessions; provider; provider = provider->next )
+        if ( provider->initializing || provider->logical_refs )
+        {
+            ReleaseSRWLockExclusive( &save_sessions_lock );
+            return E_PENDING;
+        }
+    if ( !save_sessions )
+    {
+        /* No work: concurrent shutdowns must not see a fictitious drain or
+         * change the result of the separately registered cloud callback. */
+        ReleaseSRWLockExclusive( &save_sessions_lock );
+        return S_OK;
+    }
+    save_sessions_draining = TRUE;
+    list = save_sessions;
+    save_sessions = NULL;
+    ReleaseSRWLockExclusive( &save_sessions_lock );
+
+    for ( provider = list; provider; provider = next )
+    {
+        next = provider->next;
+        destroy_provider( provider );
+    }
+
+    AcquireSRWLockExclusive( &save_sessions_lock );
+    save_sessions_draining = FALSE;
+    WakeAllConditionVariable( &save_sessions_changed );
+    ReleaseSRWLockExclusive( &save_sessions_lock );
+    return S_OK;
+}
+
+namespace nexus
+{
+HRESULT DrainGameSaveSessions() noexcept
+{
+    return drain_game_save_sessions();
+}
 }
 
 struct usage_context
@@ -1968,19 +2455,63 @@ static HRESULT delete_container( struct XGameSaveProvider *provider, const char 
     save_remote_lock gate( provider );
     if ( FAILED( gate.status ) ) return gate.status;
     HRESULT hr;
+    char dir[2048];
+    container_state expected{};
+    BOOL exists = FALSE;
+
+    if ( !provider->managed_auto )
+    {
+        /* Explicit force/download and unconfigured local providers keep their
+         * original synchronous delete order and do not run warm reconciliation. */
+        {
+            save_cs_lock local( &provider->cs ); save_root_lock root( provider );
+            if ( FAILED( root.status ) ) return root.status;
+            if ( FAILED( hr = recover_local_update( provider, name ) ) ) return hr;
+            hr = load_state( provider, name, &expected ); free_state( &expected );
+            if ( FAILED( hr ) && hr != HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ) &&
+                 hr != HRESULT_FROM_WIN32( ERROR_PATH_NOT_FOUND ) ) return hr;
+            if ( !container_dir( provider, name, dir, sizeof( dir ) ) ) return E_OUTOFMEMORY;
+            delete_directory( dir ); cancel_pending_upload( provider, name );
+        }
+        hr = provider->cloud ? cloud_delete( provider, name, NULL, FALSE ) : S_OK;
+        if ( FAILED( hr ) ) WARN( "cloud delete failed, hr %#lx.\n", hr );
+        return hr;
+    }
+
     {
         save_cs_lock local( &provider->cs ); save_root_lock root( provider );
         if ( FAILED( root.status ) ) return root.status;
         if ( FAILED( hr = recover_local_update( provider, name ) ) ) return hr;
-        container_state state{};
-        hr = load_state( provider, name, &state ); free_state( &state );
+        hr = load_state( provider, name, &expected );
+        exists = SUCCEEDED( hr );
         if ( FAILED( hr ) && hr != HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ) &&
              hr != HRESULT_FROM_WIN32( ERROR_PATH_NOT_FOUND ) ) return hr;
-        char dir[2048];
-        if ( !container_dir( provider, name, dir, sizeof( dir ) ) ) return E_OUTOFMEMORY;
-        delete_directory( dir ); cancel_pending_upload( provider, name );
     }
-    hr = provider->cloud ? cloud_delete( provider, name ) : S_OK;
+    /* Fence both presence and absence: a concurrent submit during the cloud
+     * request must leave its new bytes, index and queued snapshot intact. */
+    /* A nonnull expected state with exists=false pins absence rather than
+     * accepting any revision that appeared after the first lock was released. */
+    save_version_guard version( provider, name, &expected, exists );
+    if ( FAILED( hr = version.status() ) )
+    {
+        free_state( &expected );
+        return hr;
+    }
+    /* Verify and remove the cloud copy first so a rejected baseline leaves the
+     * local container intact for the cold reconciliation flow. */
+    hr = provider->cloud ? cloud_delete( provider, name, &expected, exists ) : S_OK;
+    if ( SUCCEEDED( hr ) )
+    {
+        save_cs_lock local( &provider->cs ); save_root_lock root( provider );
+        if ( FAILED( root.status ) ) hr = root.status;
+        if ( SUCCEEDED( hr ) ) hr = version.check();
+        if ( SUCCEEDED( hr ) )
+        {
+            if ( !container_dir( provider, name, dir, sizeof( dir ) ) ) hr = E_OUTOFMEMORY;
+            else { delete_directory( dir ); cancel_pending_upload( provider, name ); }
+        }
+    }
+    free_state( &expected );
     if ( FAILED( hr ) ) WARN( "cloud delete failed, hr %#lx.\n", hr );
     return hr;
 }

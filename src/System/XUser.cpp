@@ -491,7 +491,8 @@ static HRESULT xsts_authorize_privilege( XUserHandle user, const char *relyingPa
 static HRESULT xuser_signed_request_cancellable( XUserHandle user, const char *method, const char *url,
                                                  const char *auth, const char *extraHeaders, const void *body,
                                                  DWORD bodySize, DWORD *status, BYTE **buffer, SIZE_T *bufferSize,
-                                                 const std::atomic<bool> *cancel );
+                                                 const std::atomic<bool> *cancel, SIZE_T limit = 0,
+                                                 SRWLOCK *signatureLock = nullptr );
 static char *hstring_to_utf8( HSTRING string );
 static WCHAR *utf8_to_wide( const char *string );
 
@@ -3197,7 +3198,7 @@ UINT64 xuser_get_xuid( XUserHandle user )
 static HRESULT xuser_signed_request_cancellable( XUserHandle user, const char *method, const char *url,
                                                  const char *auth, const char *extraHeaders, const void *body,
                                                  DWORD bodySize, DWORD *status, BYTE **buffer, SIZE_T *bufferSize,
-                                                 const std::atomic<bool> *cancel )
+                                                 const std::atomic<bool> *cancel, SIZE_T limit, SRWLOCK *signatureLock )
 {
     WCHAR *methodW = NULL, *urlW = NULL, *headersW = NULL;
     char signature[105] = { 0 }, *headers = NULL;
@@ -3205,9 +3206,10 @@ static HRESULT xuser_signed_request_cancellable( XUserHandle user, const char *m
     HRESULT hr;
 
     if ( cancel && cancel->load( std::memory_order_acquire ) ) return E_ABORT;
-    if ( FAILED( hr = ( user )->GetSignature( 1, method, url, auth ? auth : "", std::min<SIZE_T>( bodySize, 8192 ),
-                                              body, signature ) ) )
-        return hr;
+    if ( signatureLock ) AcquireSRWLockExclusive( signatureLock );
+    hr = user->GetSignature( 1, method, url, auth ? auth : "", std::min<SIZE_T>( bodySize, 8192 ), body, signature );
+    if ( signatureLock ) ReleaseSRWLockExclusive( signatureLock );
+    if ( FAILED( hr ) ) return hr;
     headersSize = strlen( "Authorization: \r\nSignature: \r\n" ) + ( auth ? strlen( auth ) : 0 ) + 104 +
                   ( extraHeaders ? strlen( extraHeaders ) : 0 ) + 1;
     if ( !( headers = static_cast<std::remove_reference_t<decltype( headers )>>( calloc( 1, headersSize ) ) ) )
@@ -3259,12 +3261,10 @@ static HRESULT xuser_signed_request_cancellable( XUserHandle user, const char *m
                 hr = E_ABORT;
                 break;
             }
-            if ( SUCCEEDED( hr = user->transport.HttpRaw( methodW, urlW, headersW, body, bodySize, status, buffer,
-                                                          bufferSize ) ) &&
-                 *status < 500 )
-                break;
-            if ( hr == E_ABORT || hr == E_INVALIDARG || hr == E_OUTOFMEMORY )
-                break;
+            hr = limit ? http_get_raw_bounded( urlW, headersW, limit, status, buffer, bufferSize )
+                       : user->transport.HttpRaw( methodW, urlW, headersW, body, bodySize, status, buffer, bufferSize );
+            if ( SUCCEEDED( hr ) && *status < 500 ) break;
+            if ( hr == E_ABORT || hr == E_INVALIDARG || hr == E_OUTOFMEMORY || hr == NEXUS_HTTP_BODY_LIMIT ) break;
             if ( SUCCEEDED( hr ) )
             {
                 free( *buffer );
@@ -3288,6 +3288,14 @@ HRESULT xuser_signed_request( XUserHandle user, const char *method, const char *
 {
     return xuser_signed_request_cancellable( user, method, url, auth, extraHeaders, body, bodySize, status, buffer,
                                              bufferSize, nullptr );
+}
+
+HRESULT xuser_signed_get_bounded( XUserHandle user, const char *url, const char *auth, const char *extraHeaders,
+                                 SIZE_T limit, SRWLOCK *signatureLock, DWORD *status, BYTE **buffer, SIZE_T *bufferSize )
+{
+    if ( !limit ) return E_INVALIDARG;
+    return xuser_signed_request_cancellable( user, "GET", url, auth, extraHeaders, nullptr, 0, status, buffer,
+                                             bufferSize, nullptr, limit, signatureLock );
 }
 
 static HRESULT xsts_authorize( XUserHandle user, const char *relyingParty, BOOL title, char **auth, bool presence,
