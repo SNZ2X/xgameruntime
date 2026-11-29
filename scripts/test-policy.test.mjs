@@ -251,11 +251,16 @@ test('save commit recovery retains dirty revisions and tests cold relaunch confl
     assert.match(fixture,/#include "gamesave-transfer.cpp"/);
     for(const label of ['commit-release-error-visible','commit-relaunch-can-sync','commit-real-conflict-preserved','commit-real-conflict-no-write','newer-local-not-acknowledged','acknowledged-remote-base-durable','newer-local-relaunch-upload'])
         assert.ok(fixture.includes('"'+label+'"'),label);
-    assert.match(read('tests/CMakeLists.txt'),/foreach\(probe sync transfer commit atomic index fencing\)/);
+    assert.match(read('tests/CMakeLists.txt'),/foreach\(probe sync transfer commit atomic index fencing lifecycle\)/);
     assert.match(read('scripts/test-component.mjs'),/\['nexus_gamesave-commit', 183\]/);
     for(const label of ['read-error-sync-reported','read-error-update-reported','read-error-original-revision',
         'delete-failure-reported','delete-failure-index-unchanged','delete-retry-index'])
         assert.ok(fixture.includes('"'+label+'"'));
+});
+
+test('bounded parallel save downloads have a required native probe',()=>{
+    assert.match(read('tests/CMakeLists.txt'),/add_executable\(nexus_gamesave-parallel Nexus\/gamesave-parallel\.cpp\)/);
+    assert.match(read('scripts/test-component.mjs'),/\['nexus_gamesave-parallel', 70\]/);
 });
 
 test('save result APIs never inspect opaque async storage or share operation identities',()=>{
@@ -556,6 +561,25 @@ test('remote save fencing requires synthetic ABA, crash and concurrent local-wri
         assert.ok(fixture.includes('"'+label+'"'),label);
 });
 
+
+test('persistent save sessions keep one worker per key and verify warm baselines',()=>{
+    assert.match(read('tests/CMakeLists.txt'),/foreach\(probe sync transfer commit atomic index fencing lifecycle\)/);
+    assert.match(read('scripts/test-component.mjs'),/\['nexus_gamesave-lifecycle', 179\]/);
+    assert.match(read('src/System/XGameSave.cpp'),/save_version_guard version\( provider, name, &expected, exists \)/);
+    const fixture=read('tests/Nexus/gamesave-lifecycle.cpp');
+    for(const label of ['lifecycle-second-joins','lifecycle-reentrant-does-not-deadlock',
+        'lifecycle-close-does-not-join','lifecycle-worker-survives','lifecycle-explicit-drain',
+        'lifecycle-drain-no-extra-http','lifecycle-baseline-changed-rejected',
+        'lifecycle-baseline-changed-no-write','lifecycle-deferred-no-retry-storm',
+        'lifecycle-absence-rejected','lifecycle-deleted-rejected','lifecycle-stale-delete-rejected','lifecycle-force-writes',
+        'lifecycle-auth-refreshed','lifecycle-identity-distinct','lifecycle-unrelated-atom-accepted',
+        'lifecycle-target-timestamp-required','lifecycle-atom-absence-accepted',
+        'lifecycle-delete-present-fenced','lifecycle-delete-absent-fenced','lifecycle-delete-pre-guard-creation-fenced',
+        'lifecycle-session-limit','lifecycle-shutdown-live-pending','lifecycle-shutdown-init-pending',
+        'lifecycle-configured-cloud-worker','lifecycle-configured-first-download','lifecycle-configured-reopen-no-http',
+        'lifecycle-configured-upload-confirmed'])
+        assert.ok(fixture.includes('"'+label+'"'),label);
+});
 
 test('MSA caller cancellation requires actual production socket and lifetime coverage',()=>{
     assert.match(read('scripts/test-component.mjs'),/\['nexus_backend-cancellation', 211\]/);

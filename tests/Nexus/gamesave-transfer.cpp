@@ -9,7 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-static unsigned checks, failures, user_closes;
+static unsigned checks, failures, user_closes, authorizations;
 
 #define CHECK( name, expr )                                                                                            \
     do                                                                                                                 \
@@ -38,6 +38,7 @@ public:
 static ClosedSaveTransport closedTransport;
 HRESULT ClosedSaveTransport::Authorization( XUserHandle user, const char *relying, char **auth )
 {
+    ++authorizations;
     *auth = strdup( "synthetic-not-a-token" );
     return *auth ? S_OK : E_OUTOFMEMORY;
 }
@@ -59,6 +60,11 @@ static struct
     /* Exact lock query values as sent, decoded once per request. */
     char lock_query[8][1024], lock_decoded[8][1024];
     unsigned lock_queries, lock_undecodable;
+    /* Deterministic listing shape for warm-baseline regressions. */
+    const char *listing_override;
+    /* Delete-container rendezvous for the managed delete fence regressions. */
+    unsigned deletes;
+    HANDLE delete_entered, delete_resume;
 } remote;
 HRESULT ClosedSaveTransport::SignedRequest( XUserHandle user, const char *method, const char *url, const char *auth,
                                             const char *headers, const void *body, DWORD count, DWORD *status,
@@ -127,16 +133,34 @@ HRESULT ClosedSaveTransport::SignedRequest( XUserHandle user, const char *method
             if ( strstr( path, "=true" ) ) ++remote.announced;
         }
     }
+    else if ( !strcmp( method, "DELETE" ) && !strcmp( path, "/Save,savedgame" ) )
+    {
+        ++remote.deletes;
+        if ( remote.delete_entered )
+        {
+            SetEvent( remote.delete_entered );
+            if ( WaitForSingleObject( remote.delete_resume, 5000 ) != WAIT_OBJECT_0 ) return E_ABORT;
+        }
+        *remote.metadata = 0;
+        *remote.time = 0;
+        *status = 204;
+        response = "{}";
+    }
     else if ( !strcmp( method, "GET" ) && !*path )
     {
-        if ( *remote.metadata )
-            snprintf(
-                listing, sizeof( listing ),
-                "{\"blobs\":[{\"fileName\":\"Save,savedgame\",\"displayName\":\"Save\",\"clientFileTime\":\"%s\"}]}",
-                remote.time );
+        if ( remote.listing_override )
+            response = remote.listing_override;
         else
-            strcpy( listing, "{\"blobs\":[]}" );
-        response = listing;
+        {
+            if ( *remote.metadata )
+                snprintf(
+                    listing, sizeof( listing ),
+                    "{\"blobs\":[{\"fileName\":\"Save,savedgame\",\"displayName\":\"Save\",\"clientFileTime\":\"%s\"}]}",
+                    remote.time );
+            else
+                strcpy( listing, "{\"blobs\":[]}" );
+            response = listing;
+        }
     }
     else if ( !strcmp( method, "PUT" ) && !strncmp( path, "/Save,savedgame?clientFileTime=", 31 ) )
     {

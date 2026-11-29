@@ -16,6 +16,10 @@ public:
                                    SIZE_T *size ) = 0;
     virtual HRESULT DirectRequest( const WCHAR *method, const WCHAR *url, const WCHAR *headers, const void *body,
                                    DWORD bodySize, DWORD *status, BYTE **output, SIZE_T *size ) = 0;
+    /* Opt-in: atom GETs may run on two threads with independent result slots. */
+    virtual bool SupportsBoundedAtomRead() const { return false; }
+    virtual HRESULT ReadAtomBounded( XUserHandle, const char *, const char *, const char *, SIZE_T, SRWLOCK *,
+                                     DWORD *, BYTE **, SIZE_T * ) { return E_NOTIMPL; }
     virtual void CloseUser( XUserHandle user ) = 0;
     virtual bool CanResolveConflicts() const { return false; }
     virtual SaveConflictChoice ResolveConflict( const WCHAR *details ) { return SaveConflictChoice::Cancel; }
