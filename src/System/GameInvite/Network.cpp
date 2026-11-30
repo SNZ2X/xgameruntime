@@ -166,7 +166,7 @@ HRESULT SendNetworkInvite( NetworkTransport &network, XUserHandle user, UINT32 t
     }
     catch ( ... ) { return E_INVALIDARG; }
 }
-HRESULT SendActivityInvite( NetworkTransport &network, XUserHandle user, UINT64 owner, UINT32 title, const std::string &recipient ) noexcept
+HRESULT SendActivityInvite( NetworkTransport &network, XUserHandle user, UINT64 owner, UINT32 title, const std::string &recipient, ActivityInviteMode mode ) noexcept
 {
     try
     {
@@ -179,27 +179,46 @@ HRESULT SendActivityInvite( NetworkTransport &network, XUserHandle user, UINT64 
         IJsonObject *object = nullptr; if ( FAILED( value->GetObject( &object ) ) ) return E_INVALIDARG; Com<IJsonObject> data( object );
         IJsonArray *array = nullptr; if ( FAILED( get_json_array( object, L"userActivities", &array ) ) ) return E_INVALIDARG; Com<IJsonArray> users( array );
         UINT32 count = 0; if ( FAILED( Count( array, &count ) ) || count > 10 ) return E_INVALIDARG;
+        const auto ownerId = std::to_string( owner );
         std::string connection;
+        bool unresolved = count == 0, conflicting = false;
         for ( UINT32 i = 0; i < count; ++i )
         {
             IJsonObject *row = nullptr; if ( FAILED( array->GetObjectAt( i, &row ) ) ) return E_INVALIDARG; Com<IJsonObject> person( row );
-            if ( Text( row, L"userId" ) != std::to_string( owner ) ) continue;
+            if ( Text( row, L"userId" ) != ownerId ) { conflicting = true; continue; }
             IJsonArray *list = nullptr; if ( FAILED( get_json_array( row, L"activities", &list ) ) ) return E_INVALIDARG; Com<IJsonArray> activities( list ); UINT32 size = 0;
             if ( FAILED( Count( list, &size ) ) || size > 20 ) return E_INVALIDARG;
+            if ( size == 0 ) unresolved = true;
             for ( UINT32 j = 0; j < size; ++j )
             {
                 IJsonObject *item = nullptr; if ( FAILED( list->GetObjectAt( j, &item ) ) ) return E_INVALIDARG; Com<IJsonObject> activity( item ); DOUBLE itemTitle = 0, maximum = 0, current = 0;
-                if ( FAILED( get_json_number( item, L"titleId", &itemTitle ) ) || itemTitle != title ) continue;
-                if ( Text( item, L"joinRestriction", false ) == "Closed" ) continue;
-                if ( SUCCEEDED( get_json_number( item, L"maxPlayers", &maximum ) ) && SUCCEEDED( get_json_number( item, L"currentPlayers", &current ) ) && maximum > 0 && current >= maximum ) continue;
+                if ( FAILED( get_json_number( item, L"titleId", &itemTitle ) ) || itemTitle != title ) { conflicting = true; continue; }
+                const auto restriction = Text( item, L"joinRestriction", false );
+                if ( restriction == "Closed" || ( SUCCEEDED( get_json_number( item, L"maxPlayers", &maximum ) ) && SUCCEEDED( get_json_number( item, L"currentPlayers", &current ) ) && maximum > 0 && current >= maximum ) ) { conflicting = true; continue; }
+                IJsonValue *rawConnection = nullptr;
+                const auto read = get_json_value( item, L"connectionString", &rawConnection );
+                Com<IJsonValue> connectionValue( rawConnection );
+                if ( read == WEB_E_JSON_VALUE_NOT_FOUND ) { unresolved = true; continue; }
+                JsonValueType kind{};
+                if ( FAILED( read ) || !connectionValue || FAILED( connectionValue->get_ValueType( &kind ) ) ) { conflicting = true; continue; }
+                if ( kind == JsonValueType_Null ) { unresolved = true; continue; }
+                if ( kind != JsonValueType_String ) { conflicting = true; continue; }
                 const auto candidate = Text( item, L"connectionString", false );
-                if ( candidate.empty() || candidate.size() > 2048 ) continue;
+                if ( candidate.empty() ) { unresolved = true; continue; }
+                if ( candidate.size() > 2048 ) { conflicting = true; continue; }
                 if ( !connection.empty() && connection != candidate ) return E_INVALIDARG;
                 connection = candidate;
             }
         }
-        if ( connection.empty() ) return E_ACCESSDENIED;
-        response.clear(); hr = network.Request( user, "POST", root + "/invites", "{\"connectionString\":" + Quote( connection ) + ",\"invitedUsers\":[" + Quote( recipient ) + "]}", "1", status, response );
+        if ( connection.empty() )
+        {
+            if ( mode != ActivityInviteMode::AllowCurrentActivity || !unresolved || conflicting ) return E_ACCESSDENIED;
+            // Xbox's public SendInvites API accepts no connectionString when
+            // targeting the caller's current activity. Do not invent a join
+            // context or try a second mutation if the request is not accepted.
+        }
+        const auto body = ( connection.empty() ? std::string( "{" ) : "{\"connectionString\":" + Quote( connection ) + "," ) + "\"invitedUsers\":[" + Quote( recipient ) + "]}";
+        response.clear(); hr = network.Request( user, "POST", root + "/invites", body, "1", status, response );
         return SUCCEEDED( hr ) && ( status == 200 || status == 201 || status == 204 ) ? S_OK : FAILED( hr ) ? hr : E_FAIL;
     }
     catch ( ... ) { return E_INVALIDARG; }
