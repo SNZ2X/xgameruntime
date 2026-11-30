@@ -154,7 +154,7 @@ DWORD WINAPI Events::Run( void *context )
                     else if ( reply.size() == 4 && reply[1] == "activity" )
                     {
                         const auto id = reply[2], recipient = reply[3];
-                        const auto result = SendActivityInvite( GetNetwork(), user, xuser_get_xuid( user ), config->titleId, recipient );
+                        const auto result = SendActivityInvite( GetNetwork(), user, xuser_get_xuid( user ), config->titleId, recipient, ActivityInviteMode::AllowCurrentActivity );
                         events.transport.Exchange( { "complete", id, std::to_string( static_cast<UINT32>( result ) ) }, reply );
                     }
                 }

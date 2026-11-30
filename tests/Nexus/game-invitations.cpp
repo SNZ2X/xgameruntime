@@ -20,11 +20,12 @@ struct Network final : NetworkTransport
     std::vector<Call> calls;
     std::string activity = "{\"userActivities\":[{\"userId\":\"42\",\"activities\":[{\"titleId\":123,\"connectionString\":\"actual synthetic activity\",\"maxPlayers\":4,\"currentPlayers\":1}]}]}";
     std::string answer = "{\"id\":\"12345678-1234-1234-1234-123456789abc\"}";
-    DWORD code = 201;
-    HRESULT result = S_OK;
+    DWORD code = 201, queryCode = 200;
+    HRESULT result = S_OK, queryResult = S_OK;
     HRESULT Request( XUserHandle, const char *method, const std::string &url, const std::string &body, const char *contract, DWORD &status, std::string &reply ) noexcept override
     {
-        calls.push_back( { method, url, body, contract } ); status = url.ends_with( "/activities/query" ) ? 200 : code; reply = url.ends_with( "/activities/query" ) ? activity : answer; return result;
+        const bool query = url.ends_with( "/activities/query" );
+        calls.push_back( { method, url, body, contract } ); status = query ? queryCode : code; reply = query ? activity : answer; return query ? queryResult : result;
     }
 };
 struct Seen { unsigned accepted = 0, pending = 0, protocol = 0, modernAccepted = 0, modernPending = 0; std::string last; };
@@ -79,6 +80,48 @@ static void Requests()
     network.calls.clear(); network.activity = "{\"userActivities\":[]}"; CHECK( "no-activity-no-send", FAILED( SendActivityInvite( network, nullptr, 42, 123, "43" ) ) && network.calls.size() == 1 );
     network.calls.clear(); network.activity = "{\"userActivities\":[{\"userId\":\"99\",\"activities\":[{\"titleId\":123,\"connectionString\":\"wrong owner\"}]}]}"; CHECK( "other-account-no-send", FAILED( SendActivityInvite( network, nullptr, 42, 123, "43" ) ) && network.calls.size() == 1 );
     network.calls.clear(); CHECK( "self-not-invited", FAILED( SendActivityInvite( network, nullptr, 42, 123, "42" ) ) && network.calls.empty() );
+    Network stages;
+    stages.queryCode = 403;
+    CHECK( "lookup-403-never-sends", FAILED( SendActivityInvite( stages, nullptr, 42, 123, "43" ) ) && stages.calls.size() == 1 );
+    stages.calls.clear(); stages.queryCode = 0; stages.queryResult = E_ACCESSDENIED;
+    CHECK( "auth-error-never-sends", SendActivityInvite( stages, nullptr, 42, 123, "43" ) == E_ACCESSDENIED && stages.calls.size() == 1 );
+    stages.calls.clear(); stages.queryCode = 200; stages.queryResult = S_OK; stages.code = 403;
+    CHECK( "send-403-never-retries", FAILED( SendActivityInvite( stages, nullptr, 42, 123, "43" ) ) && stages.calls.size() == 2 );
+    stages.calls.clear(); stages.activity = "{}";
+    CHECK( "malformed-lobby-never-sends", FAILED( SendActivityInvite( stages, nullptr, 42, 123, "43" ) ) && stages.calls.size() == 1 );
+    const auto overlay = []( Network &n ) { return SendActivityInvite( n, nullptr, 42, 123, "43", ActivityInviteMode::AllowCurrentActivity ); };
+    Network current;
+    current.code = 204;
+    const auto onlyRecipient = R"({"invitedUsers":["43"]})";
+    for ( const auto *response : {
+        R"({"userActivities":[]})",
+        R"({"userActivities":[{"userId":"42","activities":[]}]})",
+        R"({"userActivities":[{"userId":"42","activities":[{"titleId":123,"joinRestriction":"InviteOnly"}]}]})",
+        R"({"userActivities":[{"userId":"42","activities":[{"titleId":123,"connectionString":null}]}]})"
+    } )
+    {
+        current.calls.clear(); current.activity = response;
+        CHECK( "current-activity-one-send-no-invented-connection", overlay( current ) == S_OK && current.calls.size() == 2 && current.calls[1].url.ends_with( "/titles/123/invites" ) && current.calls[1].body == onlyRecipient );
+    }
+    current.calls.clear(); current.code = 404;
+    CHECK( "missing-server-activity-not-success-or-retried", FAILED( overlay( current ) ) && current.calls.size() == 2 && current.calls[1].body == onlyRecipient );
+    for ( const auto *response : {
+        R"({"userActivities":[{"userId":"99","activities":[]}]})",
+        R"({"userActivities":[{"userId":"42","activities":[{"titleId":456}]}]})",
+        R"({"userActivities":[{"userId":"42","activities":[{"titleId":123,"joinRestriction":"Closed"}]}]})",
+        R"({"userActivities":[{"userId":"42","activities":[{"titleId":123,"maxPlayers":4,"currentPlayers":4}]}]})",
+        R"({"userActivities":[{"userId":"42","activities":[{"titleId":123,"connectionString":42}]}]})",
+        R"({"userActivities":[{"userId":"42","activities":[{"titleId":123,"connectionString":"a"},{"titleId":123,"connectionString":"b"}]}]})",
+        R"({})"
+    } )
+    {
+        current.calls.clear(); current.activity = response;
+        CHECK( "invalid-or-blocked-activity-no-fallback", FAILED( overlay( current ) ) && current.calls.size() == 1 );
+    }
+    current.calls.clear(); current.queryCode = 403;
+    CHECK( "denied-lookup-no-current-activity-send", FAILED( overlay( current ) ) && current.calls.size() == 1 );
+    current = Network{}; current.code = 204;
+    CHECK( "existing-overlay-route-still-sends-verified-connection", overlay( current ) == S_OK && current.calls.size() == 2 && current.calls[1].body.find( "actual synthetic activity" ) != std::string::npos );
 }
 static void Dialogs()
 {

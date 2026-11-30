@@ -14,7 +14,8 @@ public:
 };
 NetworkTransport &GetNetwork() noexcept;
 HRESULT SendNetworkInvite( NetworkTransport &network, XUserHandle user, UINT32 title, const std::vector<std::string> &session, const std::string &recipient ) noexcept;
-HRESULT SendActivityInvite( NetworkTransport &network, XUserHandle user, UINT64 owner, UINT32 title, const std::string &recipient ) noexcept;
+enum class ActivityInviteMode { RequireConnection, AllowCurrentActivity };
+HRESULT SendActivityInvite( NetworkTransport &network, XUserHandle user, UINT64 owner, UINT32 title, const std::string &recipient, ActivityInviteMode mode = ActivityInviteMode::RequireConnection ) noexcept;
 HRESULT ParseNotification( const std::string &body, UINT64 receiver, UINT32 title, const Invitation &callback ) noexcept;
 class WebSocketReader
 {
