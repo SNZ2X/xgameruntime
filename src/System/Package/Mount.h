@@ -878,9 +878,21 @@ static HRESULT WINAPI package_mount_async_provider( XAsyncOp op, const XAsyncPro
     {
         if ( !data->buffer || data->bufferSize < sizeof( context->mount ) || !context->mount ) return E_INVALIDARG;
         HRESULT hr = package_mount_ui_recheck( context );
-        if ( FAILED( hr ) ) return hr;
         SIZE_T size;
-        if ( FAILED( hr = package_mount_path_size( context->mount, &size ) ) ) return hr;
+        if ( SUCCEEDED( hr ) ) hr = package_mount_path_size( context->mount, &size );
+        if ( FAILED( hr ) )
+        {
+            /* XAsync consumes terminal results, but the worker can still hold
+             * a context reference while the completion callback collects one.
+             * Retire the rejected mount now instead of waiting for that ref. */
+            if ( hr != E_PENDING )
+            {
+                XPackageMountHandle rejected = context->mount;
+                context->mount = NULL;
+                package_mount_close( rejected );
+            }
+            return hr;
+        }
         memcpy( data->buffer, &context->mount, sizeof( context->mount ) );
         context->mount = NULL;
         return S_OK;
