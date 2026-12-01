@@ -743,18 +743,36 @@ static HRESULT package_mount_legacy( const char *identifier, XPackageMountHandle
     return package_mount_create( package, right, out );
 }
 
-/* XPackageMountWithUiAsync is the GDK's current mount entry point; titles
- * such as STALKER 2 call it instead of XPackageMountLegacy and treat failure
- * as a DLC mounting error. Content here is installed before launch, so there
- * is no UI to show: run the same mount on a worker thread, because copying a
- * large add-on can take a long time. */
+/* This PC implementation follows the no-dialog mount path observed in
+ * Gaming Services 35.117: age group isn't a mount precondition. Do not
+ * manufacture parental consent or a Store license. Bind the request and its
+ * result to the same signed-in title user; the mount verifies the license. */
+static HRESULT package_mount_ui_user( UINT64 *xuid )
+{
+    IXUserImpl *users = NULL;
+    XUserHandle user = NULL;
+    *xuid = 0;
+    HRESULT hr = QueryApiImpl( CLSID_XUserImpl, IID_IXUserImpl, ( void ** )&users );
+    if ( FAILED( hr ) ) return hr;
+    hr = users->XUserFindUserByLocalId( XUserLocalId{ 1 }, &user );
+    if ( SUCCEEDED( hr ) ) hr = users->XUserGetId( user, xuid );
+    if ( SUCCEEDED( hr ) && !*xuid ) hr = E_ACCESSDENIED;
+    if ( user ) users->XUserCloseHandle( user );
+    users->Release();
+    return hr;
+}
+
 struct package_mount_async
 {
-    LONG refs, started, canceled;
-    char identifier[33];
-    IXThreadingImpl *threading;
-    XAsyncBlock *async;
-    XPackageMountHandle mount;
+    LONG refs = 1, started = 0, canceled = 0;
+    char identifier[33]{};
+    IXThreadingImpl *threading = NULL;
+    XAsyncBlock *async = NULL;
+    XPackageMountHandle mount = NULL;
+    HMODULE worker_module = NULL;
+    UINT64 xuid = 0;
+    HRESULT ( *verify )( UINT64 * ) = package_mount_ui_user;
+    HRESULT ( *mount_package )( const char *, XPackageMountHandle * ) = package_mount_legacy;
 };
 static const char package_mount_ui_identity{};
 
@@ -763,77 +781,112 @@ static void package_mount_async_release( package_mount_async *context )
     if ( InterlockedDecrement( &context->refs ) ) return;
     if ( context->mount ) package_mount_close( context->mount );
     context->threading->Release();
-    free( context );
+    delete context;
+}
+
+static BOOL package_mount_async_canceled( package_mount_async *context )
+{
+    return InterlockedCompareExchange( &context->canceled, 0, 0 ) != 0;
+}
+
+static HRESULT package_mount_ui_recheck( package_mount_async *context )
+{
+    UINT64 current = 0;
+    HRESULT hr = context->verify( &current );
+    if ( SUCCEEDED( hr ) && current != context->xuid ) return E_ACCESSDENIED;
+    return hr;
 }
 
 static DWORD WINAPI package_mount_async_worker( void *arg )
 {
     auto context = static_cast<package_mount_async *>( arg );
-    HRESULT hr = E_ABORT;
-    if ( !InterlockedCompareExchange( &context->canceled, 0, 0 ) )
-        hr = package_mount_legacy( context->identifier, &context->mount );
-    if ( InterlockedCompareExchange( &context->canceled, 0, 0 ) ) hr = E_ABORT;
+    HMODULE module = context->worker_module;
+    const HRESULT com = CoInitializeEx( NULL, COINIT_MULTITHREADED );
+    HRESULT hr = package_mount_async_canceled( context ) ? E_ABORT : com;
+    try
+    {
+        if ( SUCCEEDED( hr ) ) hr = context->verify( &context->xuid );
+        if ( SUCCEEDED( hr ) && !context->xuid ) hr = E_ACCESSDENIED;
+        if ( SUCCEEDED( hr ) && !package_mount_async_canceled( context ) )
+            hr = context->mount_package( context->identifier, &context->mount );
+        if ( SUCCEEDED( hr ) && !package_mount_async_canceled( context ) ) hr = package_mount_ui_recheck( context );
+    }
+    catch ( const std::bad_alloc & ) { hr = E_OUTOFMEMORY; }
+    if ( package_mount_async_canceled( context ) ) hr = E_ABORT;
     if ( FAILED( hr ) && context->mount )
     {
         package_mount_close( context->mount );
         context->mount = NULL;
     }
+    /* Completion may synchronously collect and clean up the async result. The
+     * worker's own context and module references survive that callback. */
     context->threading->XAsyncComplete( context->async, hr, SUCCEEDED( hr ) ? sizeof( XPackageMountHandle ) : 0 );
     package_mount_async_release( context );
-    return 0;
+    if ( SUCCEEDED( com ) ) CoUninitialize();
+    FreeLibraryAndExitThread( module, 0 );
 }
 
 static HRESULT WINAPI package_mount_async_provider( XAsyncOp op, const XAsyncProviderData *data )
 {
     auto context = static_cast<package_mount_async *>( data->context );
-    HANDLE worker;
-    HRESULT hr;
     switch ( op )
     {
     case XAsyncOp::Begin:
         return context->threading->XAsyncSchedule( data->async, 0 );
     case XAsyncOp::DoWork:
+    {
         if ( InterlockedCompareExchange( &context->started, 1, 0 ) ) return E_PENDING;
-        if ( InterlockedCompareExchange( &context->canceled, 0, 0 ) ) return E_ABORT;
+        if ( package_mount_async_canceled( context ) ) return E_ABORT;
+        if ( !GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                                 reinterpret_cast<const WCHAR *>( &package_mount_async_worker ),
+                                 &context->worker_module ) ) return HRESULT_FROM_WIN32( GetLastError() );
         context->async = data->async;
         InterlockedIncrement( &context->refs );
-        if ( !( worker = CreateThread( NULL, 0, package_mount_async_worker, context, 0, NULL ) ) )
+        HANDLE worker = CreateThread( NULL, 0, package_mount_async_worker, context, 0, NULL );
+        if ( !worker )
         {
-            hr = HRESULT_FROM_WIN32( GetLastError() );
+            HRESULT hr = HRESULT_FROM_WIN32( GetLastError() );
+            FreeLibrary( context->worker_module );
             package_mount_async_release( context );
             return hr;
         }
         CloseHandle( worker );
         return E_PENDING;
+    }
     case XAsyncOp::GetResult:
-        if ( !data->buffer || data->bufferSize < sizeof( XPackageMountHandle ) || !context->mount )
-            return E_INVALIDARG;
-        memcpy( data->buffer, &context->mount, sizeof( XPackageMountHandle ) );
+    {
+        if ( !data->buffer || data->bufferSize < sizeof( context->mount ) || !context->mount ) return E_INVALIDARG;
+        HRESULT hr = package_mount_ui_recheck( context );
+        if ( FAILED( hr ) ) return hr;
+        SIZE_T size;
+        if ( FAILED( hr = package_mount_path_size( context->mount, &size ) ) ) return hr;
+        memcpy( data->buffer, &context->mount, sizeof( context->mount ) );
         context->mount = NULL;
-        break;
+        return S_OK;
+    }
     case XAsyncOp::Cancel:
+        /* The legacy mount owns the worker until license acquisition or file
+         * projection returns. Never publish its handle on cancellation. */
         InterlockedExchange( &context->canceled, TRUE );
-        break;
+        return S_OK;
     case XAsyncOp::Cleanup:
         package_mount_async_release( context );
-        break;
+        return S_OK;
     default:
-        break;
+        return E_NOTIMPL;
     }
-    return S_OK;
 }
 
 static HRESULT package_mount_ui_begin( const char *identifier, XAsyncBlock *async )
 {
     if ( !async || !chunks_identifier( identifier ) ) return E_INVALIDARG;
-    auto context = static_cast<package_mount_async *>( calloc( 1, sizeof( package_mount_async ) ) );
+    auto context = new ( std::nothrow ) package_mount_async;
     if ( !context ) return E_OUTOFMEMORY;
-    context->refs = 1;
     memcpy( context->identifier, identifier, sizeof( context->identifier ) );
     HRESULT hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&context->threading );
     if ( FAILED( hr ) )
     {
-        free( context );
+        delete context;
         return hr;
     }
     hr = context->threading->XAsyncBegin( async, context, &package_mount_ui_identity, "XPackageMountWithUiAsync",
@@ -844,12 +897,12 @@ static HRESULT package_mount_ui_begin( const char *identifier, XAsyncBlock *asyn
 
 static HRESULT package_mount_ui_result( XAsyncBlock *async, XPackageMountHandle *mount )
 {
+    if ( mount ) *mount = NULL;
     if ( !async || !mount ) return E_INVALIDARG;
-    *mount = NULL;
     IXThreadingImpl *threading;
     HRESULT hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&threading );
     if ( FAILED( hr ) ) return hr;
-    hr = threading->XAsyncGetResult( async, &package_mount_ui_identity, sizeof( XPackageMountHandle ), mount, NULL );
+    hr = threading->XAsyncGetResult( async, &package_mount_ui_identity, sizeof( *mount ), mount, NULL );
     threading->Release();
     return hr;
 }

@@ -375,6 +375,24 @@ static void actual_runtime( const char *child, BOOL knownGame = TRUE )
         CHECK( "runtime-content-kind-actual",
                latest->XPackageGetKind( "00000001111122223333444444444444", &kind ) == S_OK &&
                    kind == XPackageKind::Content );
+        IXThreadingImpl *threads = NULL;
+        CHECK( "runtime-mount-ui-threading", query( CLSID_XThreadingImpl, IID_IXThreadingImpl,
+                                                     ( void ** )&threads ) == S_OK && threads );
+        if ( threads )
+        {
+            XAsyncBlock async{};
+            HRESULT hr = latest->XPackageMountWithUiAsync( "00000001111122223333444444444444", &async );
+            CHECK( "runtime-mount-ui-native-start", hr == S_OK );
+            if ( hr == S_OK )
+            {
+                CHECK( "runtime-mount-ui-no-user-status", threads->XAsyncGetStatus( &async, TRUE ) ==
+                                                        E_GAMEUSER_USER_NOT_FOUND );
+                XPackageMountHandle mount = ( XPackageMountHandle )1;
+                CHECK( "runtime-mount-ui-no-user-result", latest->XPackageMountWithUiResult( &async, &mount ) ==
+                                                          E_GAMEUSER_USER_NOT_FOUND && !mount );
+            }
+            threads->Release();
+        }
         latest->Release();
     }
     WCHAR mount_root[MAX_PATH], mount_layout[MAX_PATH];
@@ -463,6 +481,142 @@ static BOOL mount_fixture_bytes( const std::wstring &path, const char *expected 
         !memcmp( bytes, expected, size );
     CloseHandle( file ); return ok;
 }
+static const content_package *ui_fixture_package;
+static mount_fixture_license *ui_fixture_license;
+static HANDLE ui_worker_entered, ui_worker_continue;
+static LONG ui_verify_calls;
+static UINT64 ui_first_xuid, ui_next_xuid;
+
+static HRESULT ui_fixture_verify( UINT64 *xuid )
+{
+    *xuid = InterlockedIncrement( &ui_verify_calls ) == 1 ? ui_first_xuid : ui_next_xuid;
+    return *xuid ? S_OK : E_ACCESSDENIED;
+}
+
+static HRESULT ui_fixture_mount( const char *identifier, XPackageMountHandle *out )
+{
+    if ( strcmp( identifier, ui_fixture_package->identifier ) ) return E_INVALIDARG;
+    if ( ui_worker_entered )
+    {
+        SetEvent( ui_worker_entered );
+        if ( WaitForSingleObject( ui_worker_continue, 10000 ) != WAIT_OBJECT_0 ) return E_FAIL;
+    }
+    return package_mount_create( *ui_fixture_package, mount_fixture_right( *ui_fixture_license ), out );
+}
+
+struct ui_fixture_completion
+{
+    unsigned calls = 0;
+    HRESULT result = E_PENDING;
+    XPackageMountHandle mount = NULL;
+    BOOL revoke_before_result = FALSE;
+    BOOL sign_out_before_result = FALSE;
+};
+
+static void CALLBACK ui_fixture_callback( XAsyncBlock *async )
+{
+    auto completion = static_cast<ui_fixture_completion *>( async->context );
+    ++completion->calls;
+    if ( completion->revoke_before_result ) ui_fixture_license->active = FALSE;
+    if ( completion->sign_out_before_result ) ui_next_xuid = 0;
+    completion->result = package_mount_ui_result( async, &completion->mount );
+}
+
+static void test_mount_ui( const content_package &package )
+{
+    IXPackageImpl4 *api = static_cast<IXPackageImpl4 *>( GetPackageInterface() );
+    XAsyncBlock invalid{};
+    XPackageMountHandle mount = ( XPackageMountHandle )1;
+    CHECK( "mount-ui-invalid-id", api->XPackageMountWithUiAsync( "invalid", &invalid ) == E_INVALIDARG );
+    CHECK( "mount-ui-null-block", api->XPackageMountWithUiAsync( package.identifier, NULL ) == E_INVALIDARG );
+    CHECK( "mount-ui-null-result", api->XPackageMountWithUiResult( &invalid, NULL ) == E_INVALIDARG );
+    CHECK( "mount-ui-null-result-block", api->XPackageMountWithUiResult( NULL, &mount ) == E_INVALIDARG && !mount );
+    IXThreadingImpl *threads = NULL;
+    HRESULT hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&threads );
+    CHECK( "mount-ui-threading", SUCCEEDED( hr ) && threads );
+    if ( !threads ) return;
+    XTaskQueueHandle queue = NULL;
+    hr = threads->XTaskQueueCreate( XTaskQueueDispatchMode::Manual, XTaskQueueDispatchMode::Manual, &queue );
+    CHECK( "mount-ui-queue", SUCCEEDED( hr ) && queue );
+    if ( !queue ) { threads->Release(); return; }
+    ui_fixture_package = &package;
+    enum scenario { success, switched_user, no_identity, cancel_early, cancel_running,
+                    no_runtime_user, no_license, revoked, signed_out, scenario_count };
+    for ( unsigned mode = 0; mode < scenario_count; ++mode )
+    {
+        /* The fixture supplies a signed-in identity, not an age group. Rights
+         * and user continuity still gate success independently. */
+        mount_fixture_license license;
+        license.active = mode != no_license;
+        ui_fixture_license = &license;
+        ui_verify_calls = 0;
+        ui_first_xuid = mode == no_identity ? 0 : 7;
+        ui_next_xuid = mode == switched_user ? 8 : 7;
+        ui_worker_entered = mode == cancel_running ? CreateEventW( NULL, TRUE, FALSE, NULL ) : NULL;
+        ui_worker_continue = mode == cancel_running ? CreateEventW( NULL, TRUE, FALSE, NULL ) : NULL;
+        ui_fixture_completion completion;
+        completion.revoke_before_result = mode == revoked;
+        completion.sign_out_before_result = mode == signed_out;
+        XAsyncBlock async{};
+        async.queue = queue;
+        async.context = &completion;
+        async.callback = ui_fixture_callback;
+        if ( mode == no_runtime_user ) hr = api->XPackageMountWithUiAsync( package.identifier, &async );
+        else
+        {
+            auto *context = new package_mount_async;
+            context->threading = threads;
+            threads->AddRef();
+            strcpy( context->identifier, package.identifier );
+            context->verify = ui_fixture_verify;
+            context->mount_package = ui_fixture_mount;
+            hr = threads->XAsyncBegin( &async, context, &package_mount_ui_identity, "fixture", package_mount_async_provider );
+            if ( FAILED( hr ) ) package_mount_async_release( context );
+        }
+        CHECK( "mount-ui-start", hr == S_OK );
+        if ( SUCCEEDED( hr ) )
+        {
+            if ( mode == cancel_early ) threads->XAsyncCancel( &async );
+            const BOOL did_work = threads->XTaskQueueDispatch( queue, XTaskQueuePort::Work, 10000 );
+            CHECK( "mount-ui-work-dispatched", did_work );
+            if ( !did_work ) exit( 1 ); /* Avoid destroying a live async fixture on timeout. */
+            if ( mode == cancel_running )
+            {
+                CHECK( "mount-ui-worker-entered", WaitForSingleObject( ui_worker_entered, 10000 ) == WAIT_OBJECT_0 );
+                threads->XAsyncCancel( &async );
+                SetEvent( ui_worker_continue );
+            }
+            CHECK( "mount-ui-callback-deferred", !completion.calls );
+            const BOOL did_complete = threads->XTaskQueueDispatch( queue, XTaskQueuePort::Completion, 10000 );
+            CHECK( "mount-ui-completion-dispatched", did_complete );
+            if ( !did_complete ) exit( 1 );
+            CHECK( "mount-ui-one-callback", completion.calls == 1 );
+            if ( mode == success )
+            {
+                SIZE_T size = 0;
+                CHECK( "mount-ui-handle-transferred", completion.result == S_OK && completion.mount &&
+                       api->XPackageGetMountPathSize( completion.mount, &size ) == S_OK && size > 1 );
+                CHECK( "mount-ui-result-consumed", FAILED( api->XPackageMountWithUiResult( &async, &mount ) ) && !mount );
+                api->XPackageCloseMountHandle( completion.mount );
+                CHECK( "mount-ui-license-closed-on-handle-close", license.closes == 1 );
+            }
+            else
+            {
+                const HRESULT expected = mode == no_runtime_user ? E_GAMEUSER_USER_NOT_FOUND :
+                                         mode == cancel_early || mode == cancel_running ? E_ABORT : E_ACCESSDENIED;
+                const bool owns_right = mode == switched_user || mode == cancel_running ||
+                                        mode == no_license || mode == revoked || mode == signed_out;
+                CHECK( "mount-ui-error-no-handle", completion.result == expected && !completion.mount );
+                CHECK( "mount-ui-error-cleans-projection", license.closes == ( owns_right ? 1u : 0u ) );
+            }
+        }
+        if ( ui_worker_entered ) CloseHandle( ui_worker_entered );
+        if ( ui_worker_continue ) CloseHandle( ui_worker_continue );
+    }
+    threads->XTaskQueueCloseHandle( queue );
+    threads->Release();
+}
+
 static void test_mount_projection()
 {
     configure( main_config );
@@ -495,6 +649,7 @@ static void test_mount_projection()
     content_join( folder, L"mount-workspace", workspace );
     CHECK( "mount-managed-workspace-created", CreateDirectoryW( workspace, NULL ) );
     CHECK( "mount-managed-workspace-published", SetEnvironmentVariableW( L"XODUS_MOUNT_ROOT", workspace ) );
+    test_mount_ui( package );
     mount_fixture_license first, second;
     XPackageMountHandle mount = NULL, other = NULL;
     CHECK( "mount-create-private-view", package_mount_create( package, mount_fixture_right( first ), &mount ) == S_OK && mount );
