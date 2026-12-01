@@ -375,6 +375,24 @@ static void actual_runtime( const char *child, BOOL knownGame = TRUE )
         CHECK( "runtime-content-kind-actual",
                latest->XPackageGetKind( "00000001111122223333444444444444", &kind ) == S_OK &&
                    kind == XPackageKind::Content );
+        IXThreadingImpl *threads = NULL;
+        CHECK( "runtime-mount-ui-threading", query( CLSID_XThreadingImpl, IID_IXThreadingImpl,
+                                                     ( void ** )&threads ) == S_OK && threads );
+        if ( threads )
+        {
+            XAsyncBlock async{};
+            HRESULT hr = latest->XPackageMountWithUiAsync( "00000001111122223333444444444444", &async );
+            CHECK( "runtime-mount-ui-native-start", hr == S_OK );
+            if ( hr == S_OK )
+            {
+                CHECK( "runtime-mount-ui-no-user-status", threads->XAsyncGetStatus( &async, TRUE ) ==
+                                                        E_GAMEUSER_USER_NOT_FOUND );
+                XPackageMountHandle mount = ( XPackageMountHandle )1;
+                CHECK( "runtime-mount-ui-no-user-result", latest->XPackageMountWithUiResult( &async, &mount ) ==
+                                                          E_GAMEUSER_USER_NOT_FOUND && !mount );
+            }
+            threads->Release();
+        }
         latest->Release();
     }
     WCHAR mount_root[MAX_PATH], mount_layout[MAX_PATH];
@@ -463,6 +481,202 @@ static BOOL mount_fixture_bytes( const std::wstring &path, const char *expected 
         !memcmp( bytes, expected, size );
     CloseHandle( file ); return ok;
 }
+static const content_package *ui_fixture_package;
+static mount_fixture_license *ui_fixture_license;
+static HANDLE ui_worker_entered, ui_worker_continue;
+static LONG ui_verify_calls;
+static UINT64 ui_first_xuid, ui_next_xuid;
+
+static HRESULT ui_fixture_verify( UINT64 *xuid )
+{
+    *xuid = InterlockedIncrement( &ui_verify_calls ) == 1 ? ui_first_xuid : ui_next_xuid;
+    return *xuid ? S_OK : E_ACCESSDENIED;
+}
+
+static HRESULT ui_fixture_mount( const char *identifier, XPackageMountHandle *out )
+{
+    if ( strcmp( identifier, ui_fixture_package->identifier ) ) return E_INVALIDARG;
+    if ( ui_worker_entered )
+    {
+        SetEvent( ui_worker_entered );
+        if ( WaitForSingleObject( ui_worker_continue, 10000 ) != WAIT_OBJECT_0 ) return E_FAIL;
+    }
+    return package_mount_create( *ui_fixture_package, mount_fixture_right( *ui_fixture_license ), out );
+}
+
+struct ui_fixture_completion
+{
+    unsigned calls = 0;
+    HRESULT result = E_PENDING;
+    XPackageMountHandle mount = NULL;
+    BOOL revoke_before_result = FALSE;
+    BOOL sign_out_before_result = FALSE;
+};
+
+static void CALLBACK ui_fixture_callback( XAsyncBlock *async )
+{
+    auto completion = static_cast<ui_fixture_completion *>( async->context );
+    ++completion->calls;
+    if ( completion->revoke_before_result ) ui_fixture_license->active = FALSE;
+    if ( completion->sign_out_before_result ) ui_next_xuid = 0;
+    completion->result = package_mount_ui_result( async, &completion->mount );
+}
+
+static void test_mount_ui( const content_package &package )
+{
+    IXPackageImpl4 *api = static_cast<IXPackageImpl4 *>( GetPackageInterface() );
+    XAsyncBlock invalid{};
+    XPackageMountHandle mount = ( XPackageMountHandle )1;
+    CHECK( "mount-ui-invalid-id", api->XPackageMountWithUiAsync( "invalid", &invalid ) == E_INVALIDARG );
+    CHECK( "mount-ui-null-block", api->XPackageMountWithUiAsync( package.identifier, NULL ) == E_INVALIDARG );
+    CHECK( "mount-ui-null-result", api->XPackageMountWithUiResult( &invalid, NULL ) == E_INVALIDARG );
+    CHECK( "mount-ui-null-result-block", api->XPackageMountWithUiResult( NULL, &mount ) == E_INVALIDARG && !mount );
+    IXThreadingImpl *threads = NULL;
+    HRESULT hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&threads );
+    CHECK( "mount-ui-threading", SUCCEEDED( hr ) && threads );
+    if ( !threads ) return;
+    XTaskQueueHandle queue = NULL;
+    hr = threads->XTaskQueueCreate( XTaskQueueDispatchMode::Manual, XTaskQueueDispatchMode::Manual, &queue );
+    CHECK( "mount-ui-queue", SUCCEEDED( hr ) && queue );
+    if ( !queue ) { threads->Release(); return; }
+    ui_fixture_package = &package;
+    enum scenario { success, switched_user, no_identity, cancel_early, cancel_running,
+                    no_runtime_user, no_license, revoked, signed_out, scenario_count };
+    for ( unsigned mode = 0; mode < scenario_count; ++mode )
+    {
+        /* The fixture supplies a signed-in identity, not an age group. Rights
+         * and user continuity still gate success independently. */
+        mount_fixture_license license;
+        license.active = mode != no_license;
+        ui_fixture_license = &license;
+        ui_verify_calls = 0;
+        ui_first_xuid = mode == no_identity ? 0 : 7;
+        ui_next_xuid = mode == switched_user ? 8 : 7;
+        ui_worker_entered = mode == cancel_running ? CreateEventW( NULL, TRUE, FALSE, NULL ) : NULL;
+        ui_worker_continue = mode == cancel_running ? CreateEventW( NULL, TRUE, FALSE, NULL ) : NULL;
+        ui_fixture_completion completion;
+        completion.revoke_before_result = mode == revoked;
+        completion.sign_out_before_result = mode == signed_out;
+        XAsyncBlock async{};
+        async.queue = queue;
+        async.context = &completion;
+        async.callback = ui_fixture_callback;
+        if ( mode == no_runtime_user ) hr = api->XPackageMountWithUiAsync( package.identifier, &async );
+        else
+        {
+            auto *context = new package_mount_async;
+            context->threading = threads;
+            threads->AddRef();
+            strcpy( context->identifier, package.identifier );
+            context->verify = ui_fixture_verify;
+            context->mount_package = ui_fixture_mount;
+            hr = threads->XAsyncBegin( &async, context, &package_mount_ui_identity, "fixture", package_mount_async_provider );
+            if ( FAILED( hr ) ) package_mount_async_release( context );
+        }
+        CHECK( "mount-ui-start", hr == S_OK );
+        if ( SUCCEEDED( hr ) )
+        {
+            if ( mode == cancel_early ) threads->XAsyncCancel( &async );
+            const BOOL did_work = threads->XTaskQueueDispatch( queue, XTaskQueuePort::Work, 10000 );
+            CHECK( "mount-ui-work-dispatched", did_work );
+            if ( !did_work ) exit( 1 ); /* Avoid destroying a live async fixture on timeout. */
+            if ( mode == cancel_running )
+            {
+                CHECK( "mount-ui-worker-entered", WaitForSingleObject( ui_worker_entered, 10000 ) == WAIT_OBJECT_0 );
+                threads->XAsyncCancel( &async );
+                SetEvent( ui_worker_continue );
+            }
+            CHECK( "mount-ui-callback-deferred", !completion.calls );
+            const BOOL did_complete = threads->XTaskQueueDispatch( queue, XTaskQueuePort::Completion, 10000 );
+            CHECK( "mount-ui-completion-dispatched", did_complete );
+            if ( !did_complete ) exit( 1 );
+            CHECK( "mount-ui-one-callback", completion.calls == 1 );
+            if ( mode == success )
+            {
+                SIZE_T size = 0;
+                CHECK( "mount-ui-handle-transferred", completion.result == S_OK && completion.mount &&
+                       api->XPackageGetMountPathSize( completion.mount, &size ) == S_OK && size > 1 );
+                CHECK( "mount-ui-result-consumed", FAILED( api->XPackageMountWithUiResult( &async, &mount ) ) && !mount );
+                api->XPackageCloseMountHandle( completion.mount );
+                CHECK( "mount-ui-license-closed-on-handle-close", license.closes == 1 );
+            }
+            else
+            {
+                const HRESULT expected = mode == no_runtime_user ? E_GAMEUSER_USER_NOT_FOUND :
+                                         mode == cancel_early || mode == cancel_running ? E_ABORT : E_ACCESSDENIED;
+                const bool owns_right = mode == switched_user || mode == cancel_running ||
+                                        mode == no_license || mode == revoked || mode == signed_out;
+                CHECK( "mount-ui-error-no-handle", completion.result == expected && !completion.mount );
+                CHECK( "mount-ui-error-cleans-projection", license.closes == ( owns_right ? 1u : 0u ) );
+            }
+        }
+        if ( ui_worker_entered ) CloseHandle( ui_worker_entered );
+        if ( ui_worker_continue ) CloseHandle( ui_worker_continue );
+    }
+    threads->XTaskQueueCloseHandle( queue );
+    threads->Release();
+}
+
+/* This mode is driven by the native broker integration test with externally
+ * prepared fictional package data and a real host workspace. The fixture
+ * supplies rights solely to exercise the exact production projection code. */
+static void test_hosted_projection()
+{
+    WCHAR root[MAX_PATH];
+    const DWORD root_len = GetEnvironmentVariableW( L"NEXUS_TEST_DLC_ROOT", root, MAX_PATH );
+    CHECK( "hosted-dlc-test-root", root_len && root_len < MAX_PATH );
+    if ( !root_len || root_len >= MAX_PATH ) return;
+    content_package package{};
+    const bool loaded = content_load( root, &package ) && package.content;
+    CHECK( "hosted-dlc-content-loaded", loaded );
+    if ( !loaded ) return;
+    XPackageMountHandle mount = NULL;
+    mount_fixture_license denied;
+    denied.active = FALSE;
+    CHECK( "hosted-dlc-denied-before-projection", package_mount_create( package, mount_fixture_right( denied ), &mount ) == E_ACCESSDENIED &&
+           !mount && denied.closes == 1 );
+    mount_fixture_license license;
+    CHECK( "hosted-dlc-mount", package_mount_create( package, mount_fixture_right( license ), &mount ) == S_OK && mount );
+    if ( !mount ) return;
+    package_mount_owner owner{ package_mount_acquire( mount ) };
+    CHECK( "hosted-dlc-did-not-copy", owner.p && owner.p->projection.value != INVALID_SOCKET );
+    if ( !owner.p ) { package_mount_close( mount ); return; }
+    std::wstring path = owner.p->directory;
+    SIZE_T size = 0;
+    char api_path[MAX_PATH * 4];
+    CHECK( "hosted-dlc-api-returns-live-path", package_mount_path_size( mount, &size ) == S_OK && size > 1 &&
+           package_mount_path( mount, sizeof( api_path ), api_path ) == S_OK && strlen( api_path ) + 1 == size );
+    WCHAR original[MAX_PATH];
+    content_join( root, L"Stalker2\\Plugins\\gamefeatures\\S2_DLC1\\Content\\Paks\\WinGDK\\data.pak", original );
+    const std::wstring file = path + L"\\Stalker2\\Plugins\\gamefeatures\\S2_DLC1\\Content\\Paks\\WinGDK\\data.pak";
+    CHECK( "hosted-dlc-read-mapped", mount_fixture_bytes( file, "hosted payload" ) );
+    CHECK( "hosted-dlc-unmapped-hidden", GetFileAttributesW( ( path + L"\\appxmanifest.xml" ).c_str() ) == INVALID_FILE_ATTRIBUTES );
+    const DWORD attributes = GetFileAttributesW( file.c_str() );
+    CHECK( "hosted-dlc-file-is-ordinary-readonly", attributes != INVALID_FILE_ATTRIBUTES &&
+           ( attributes & FILE_ATTRIBUTE_READONLY ) && !( attributes & FILE_ATTRIBUTE_REPARSE_POINT ) );
+    HANDLE data = CreateFileW( file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL );
+    HANDLE mapping = data != INVALID_HANDLE_VALUE ? CreateFileMappingW( data, NULL, PAGE_READONLY, 0, 0, NULL ) : NULL;
+    void *bytes = mapping ? MapViewOfFile( mapping, FILE_MAP_READ, 0, 0, 14 ) : NULL;
+    CHECK( "hosted-dlc-memory-map", bytes && !memcmp( bytes, "hosted payload", 14 ) );
+    if ( bytes ) UnmapViewOfFile( bytes );
+    if ( mapping ) CloseHandle( mapping );
+    if ( data != INVALID_HANDLE_VALUE ) CloseHandle( data );
+    HANDLE write = CreateFileW( file.c_str(), GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
+    CHECK( "hosted-dlc-existing-asset-protected", write == INVALID_HANDLE_VALUE );
+    if ( write != INVALID_HANDLE_VALUE ) CloseHandle( write );
+    write_text( ( path + L"\\session-write.bin" ).c_str(), "temporary session output" );
+    CHECK( "hosted-dlc-new-session-file", mount_fixture_bytes( path + L"\\session-write.bin", "temporary session output" ) );
+    CHECK( "hosted-dlc-new-file-not-in-install", GetFileAttributesW( ( std::wstring( root ) + L"\\session-write.bin" ).c_str() ) == INVALID_FILE_ATTRIBUTES );
+    license.active = FALSE;
+    size = 1;
+    CHECK( "hosted-dlc-expired-license-no-path", package_mount_path_size( mount, &size ) == E_ACCESSDENIED && !size );
+    package_mount_release( owner.p );
+    owner.p = NULL;
+    package_mount_close( mount );
+    CHECK( "hosted-dlc-closed-original-intact", mount_fixture_bytes( original, "hosted payload" ) && license.closes == 1 );
+    CHECK( "hosted-dlc-close-unpublishes-view", GetFileAttributesW( path.c_str() ) == INVALID_FILE_ATTRIBUTES );
+}
+
 static void test_mount_projection()
 {
     configure( main_config );
@@ -495,6 +709,7 @@ static void test_mount_projection()
     content_join( folder, L"mount-workspace", workspace );
     CHECK( "mount-managed-workspace-created", CreateDirectoryW( workspace, NULL ) );
     CHECK( "mount-managed-workspace-published", SetEnvironmentVariableW( L"XODUS_MOUNT_ROOT", workspace ) );
+    test_mount_ui( package );
     mount_fixture_license first, second;
     XPackageMountHandle mount = NULL, other = NULL;
     CHECK( "mount-create-private-view", package_mount_create( package, mount_fixture_right( first ), &mount ) == S_OK && mount );
@@ -790,7 +1005,7 @@ static void test_deployed_destination()
     CHECK( "deployed-no-destination-root-payload-rejected", !content_load( root, &package ) );
     /* An invalid declared path must not hide behind the other coordinate. */
     write_text( layout, "<Package><Chunk>"
-        "<FileGroup SourcePath=\"..\\outside\" Include=\"*.png\" DestinationPath=\"\\Assets\"/>"
+        "<FileGroup SourcePath=\"build\\..\\outside\" Include=\"*.png\" DestinationPath=\"\\Assets\"/>"
         "</Chunk></Package>" );
     CHECK( "deployed-invalid-source-declaration-rejected", !content_load( root, &package ) );
     write_text( layout, "<Package><Chunk>"
@@ -1003,7 +1218,34 @@ static void test_deployed_host_source()
     CHECK( "host-source-wildcard-rejected", !content_load( root, &package ) );
     write_text( layout, "<Package><Chunk><FileGroup SourcePath=\"..\\outside\" Include=\"*.pak\""
                         " DestinationPath=\"\\Content\"/></Chunk></Package>" );
+    CHECK( "parent-build-source-explicit-destination-loaded", content_load( root, &package ) );
+    /* #657: build-layout parent prefixes are never used as file coordinates. */
+    write_text( layout, "<Package><Chunk Id=\"1000\">"
+                         "<FileGroup SourcePath=\"../../build/root\" Include=\"MicrosoftGame.config\" DestinationPath=\".\"/>"
+                         "<FileGroup SourcePath=\"..\\../Stalker2\\Plugins\\gamefeatures\\S2_DLC1\\Content\\Paks\\WinGDK\""
+                         " Include=\"*.pak\" DestinationPath=\"\\Content\"/>"
+                         "</Chunk></Package>" );
+    CHECK( "parent-build-source-discovered", content_load( root, &package ) );
+    CHECK( "parent-build-source-enumerated", content_query_identifier( "D0000000000C", sizeof( identifier ), identifier ) == S_OK );
+    package_mount_plan parent_plan;
+    CHECK( "parent-build-source-projected", package_mount_read_plan( package, parent_plan ) == S_OK &&
+               parent_plan.groups == 2 && parent_plan.files.size() == 2 &&
+               parent_plan.destinations.count( L"Content\\re_dlc_000.pak" ) &&
+               parent_plan.files[parent_plan.destinations.at( L"Content\\re_dlc_000.pak" )].source == pak_source );
+    write_text( layout, "<Package><Chunk><FileGroup SourcePath=\"..\\outside\" Include=\"*.pak\"/></Chunk></Package>" );
+    CHECK( "parent-build-source-without-destination-rejected", !content_load( root, &package ) );
+    write_text( layout, "<Package><Chunk><FileGroup SourcePath=\"..\\outside\" Include=\"*.pak\""
+                         " DestinationPath=\"\"/></Chunk></Package>" );
+    CHECK( "parent-build-source-empty-destination-rejected", !content_load( root, &package ) );
+    write_text( layout, "<Package><Chunk><FileGroup SourcePath=\"build\\..\\outside\" Include=\"*.pak\""
+                         " DestinationPath=\"\\Content\"/></Chunk></Package>" );
     CHECK( "host-source-traversal-rejected", !content_load( root, &package ) );
+    write_text( layout, "<Package><Chunk><FileGroup SourcePath=\".././\" Include=\"*.pak\""
+                         " DestinationPath=\"\\Content\"/></Chunk></Package>" );
+    CHECK( "parent-build-source-empty-suffix-rejected", !content_load( root, &package ) );
+    write_text( layout, "<Package><Chunk><FileGroup SourcePath=\"../build/*\" Include=\"*.pak\""
+                         " DestinationPath=\"\\Content\"/></Chunk></Package>" );
+    CHECK( "parent-build-source-wildcard-rejected", !content_load( root, &package ) );
     write_text( layout, "<Package><Chunk><FileGroup SourcePath=\"D:/titles/source\" Include=\"*.pak\""
                         " DestinationPath=\"C:\\outside\"/></Chunk></Package>" );
     CHECK( "host-source-drive-destination-rejected", !content_load( root, &package ) );
@@ -1378,6 +1620,12 @@ int main( int argc, char **argv )
     {
         actual_runtime( argv[1], argc < 3 || strcmp( argv[2], "--kind-unknown" ) );
         printf( "CHUNK CHILD CHECKS %u FAILURES %u\n", checks, failures );
+        return failures ? 1 : 0;
+    }
+    if ( argc == 2 && !strcmp( argv[1], "--hosted-dlc-projection" ) )
+    {
+        test_hosted_projection();
+        printf( "HOSTED DLC CHECKS %u FAILURES %u\n", checks, failures );
         return failures ? 1 : 0;
     }
     GetTempPathW( MAX_PATH, temporary );
