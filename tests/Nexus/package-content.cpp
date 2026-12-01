@@ -790,7 +790,7 @@ static void test_deployed_destination()
     CHECK( "deployed-no-destination-root-payload-rejected", !content_load( root, &package ) );
     /* An invalid declared path must not hide behind the other coordinate. */
     write_text( layout, "<Package><Chunk>"
-        "<FileGroup SourcePath=\"..\\outside\" Include=\"*.png\" DestinationPath=\"\\Assets\"/>"
+        "<FileGroup SourcePath=\"build\\..\\outside\" Include=\"*.png\" DestinationPath=\"\\Assets\"/>"
         "</Chunk></Package>" );
     CHECK( "deployed-invalid-source-declaration-rejected", !content_load( root, &package ) );
     write_text( layout, "<Package><Chunk>"
@@ -1003,7 +1003,34 @@ static void test_deployed_host_source()
     CHECK( "host-source-wildcard-rejected", !content_load( root, &package ) );
     write_text( layout, "<Package><Chunk><FileGroup SourcePath=\"..\\outside\" Include=\"*.pak\""
                         " DestinationPath=\"\\Content\"/></Chunk></Package>" );
+    CHECK( "parent-build-source-explicit-destination-loaded", content_load( root, &package ) );
+    /* #657: build-layout parent prefixes are never used as file coordinates. */
+    write_text( layout, "<Package><Chunk Id=\"1000\">"
+                         "<FileGroup SourcePath=\"../../build/root\" Include=\"MicrosoftGame.config\" DestinationPath=\".\"/>"
+                         "<FileGroup SourcePath=\"..\\../Stalker2\\Plugins\\gamefeatures\\S2_DLC1\\Content\\Paks\\WinGDK\""
+                         " Include=\"*.pak\" DestinationPath=\"\\Content\"/>"
+                         "</Chunk></Package>" );
+    CHECK( "parent-build-source-discovered", content_load( root, &package ) );
+    CHECK( "parent-build-source-enumerated", content_query_identifier( "D0000000000C", sizeof( identifier ), identifier ) == S_OK );
+    package_mount_plan parent_plan;
+    CHECK( "parent-build-source-projected", package_mount_read_plan( package, parent_plan ) == S_OK &&
+               parent_plan.groups == 2 && parent_plan.files.size() == 2 &&
+               parent_plan.destinations.count( L"Content\\re_dlc_000.pak" ) &&
+               parent_plan.files[parent_plan.destinations.at( L"Content\\re_dlc_000.pak" )].source == pak_source );
+    write_text( layout, "<Package><Chunk><FileGroup SourcePath=\"..\\outside\" Include=\"*.pak\"/></Chunk></Package>" );
+    CHECK( "parent-build-source-without-destination-rejected", !content_load( root, &package ) );
+    write_text( layout, "<Package><Chunk><FileGroup SourcePath=\"..\\outside\" Include=\"*.pak\""
+                         " DestinationPath=\"\"/></Chunk></Package>" );
+    CHECK( "parent-build-source-empty-destination-rejected", !content_load( root, &package ) );
+    write_text( layout, "<Package><Chunk><FileGroup SourcePath=\"build\\..\\outside\" Include=\"*.pak\""
+                         " DestinationPath=\"\\Content\"/></Chunk></Package>" );
     CHECK( "host-source-traversal-rejected", !content_load( root, &package ) );
+    write_text( layout, "<Package><Chunk><FileGroup SourcePath=\".././\" Include=\"*.pak\""
+                         " DestinationPath=\"\\Content\"/></Chunk></Package>" );
+    CHECK( "parent-build-source-empty-suffix-rejected", !content_load( root, &package ) );
+    write_text( layout, "<Package><Chunk><FileGroup SourcePath=\"../build/*\" Include=\"*.pak\""
+                         " DestinationPath=\"\\Content\"/></Chunk></Package>" );
+    CHECK( "parent-build-source-wildcard-rejected", !content_load( root, &package ) );
     write_text( layout, "<Package><Chunk><FileGroup SourcePath=\"D:/titles/source\" Include=\"*.pak\""
                         " DestinationPath=\"C:\\outside\"/></Chunk></Package>" );
     CHECK( "host-source-drive-destination-rejected", !content_load( root, &package ) );

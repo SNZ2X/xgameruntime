@@ -305,15 +305,22 @@ static BOOL content_host_source( const char *text )
     return drive || network;
 }
 
-/* A host SourcePath is accepted as a declaration only alongside a destination,
- * and never becomes a filesystem coordinate. Relative sources keep all package
- * component rules. */
+/* Build SourcePath declarations never become filesystem coordinates. In addition
+ * to absolute host paths, producers can use leading parent components to refer
+ * to files outside their build root. Validate the suffix, but only allow steps
+ * upwards here, never in the package path parser used for actual file access. */
 static BOOL content_layout_source( xmlNodePtr node, BOOL destination )
 {
-    char value[MAX_PATH];
+    char value[MAX_PATH], normalized[MAX_PATH];
     if ( !content_text( node, "SourcePath", value, sizeof( value ) ) ) return FALSE;
     if ( content_host_source( value ) ) return destination;
-    return content_layout_location( node, "SourcePath", value, sizeof( value ) );
+    const char *suffix = value;
+    while ( suffix[0] == '.' && suffix[1] == '.' && ( suffix[2] == '/' || suffix[2] == '\\' ) )
+        suffix += 3;
+    if ( suffix != value )
+        return destination && *suffix != '/' && *suffix != '\\' &&
+               content_package_relative( suffix, normalized, sizeof( normalized ) ) && *normalized;
+    return content_package_relative( value, normalized, sizeof( normalized ) );
 }
 
 /* Include may carry one literal directory prefix; wildcards are leaf-only. */
@@ -375,10 +382,9 @@ enum content_layout_coordinate
     CONTENT_LAYOUT_DESTINATION = 1
 };
 
-/* Validate every declared declaration before any tree is inspected, so an
- * invalid path cannot hide behind the other coordinate. An opaque absolute
- * build SourcePath is accepted only with an explicit destination; the deployed
- * destination coordinate is still the only one that can then resolve files. */
+/* Validate every declaration before any tree is inspected, so an invalid path
+ * cannot hide behind the other coordinate. A build SourcePath is accepted only
+ * with an explicit destination; only that coordinate can then resolve files. */
 static BOOL content_layout_declarations( xmlNodePtr node, UINT depth, UINT *groups )
 {
     char include[MAX_PATH], prefix[MAX_PATH];
