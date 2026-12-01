@@ -230,7 +230,7 @@ done:
 
 
 // Preserve the existing typed entrypoint for atomic-cancellation callers.
-static HRESULT xodus_request( UINT16 type, const char *body, UINT16 size, char **response, UINT16 *responseSize,
+[[maybe_unused]] static HRESULT xodus_request( UINT16 type, const char *body, UINT16 size, char **response, UINT16 *responseSize,
                                DWORD timeoutMilliseconds = 95000, const std::atomic<bool> *cancellation = nullptr )
 {
     return xodus_request_with_shared_cancellation( type, body, size, response, responseSize,

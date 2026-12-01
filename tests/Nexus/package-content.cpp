@@ -617,6 +617,66 @@ static void test_mount_ui( const content_package &package )
     threads->Release();
 }
 
+/* This mode is driven by the native broker integration test with externally
+ * prepared fictional package data and a real host workspace. The fixture
+ * supplies rights solely to exercise the exact production projection code. */
+static void test_hosted_projection()
+{
+    WCHAR root[MAX_PATH];
+    const DWORD root_len = GetEnvironmentVariableW( L"NEXUS_TEST_DLC_ROOT", root, MAX_PATH );
+    CHECK( "hosted-dlc-test-root", root_len && root_len < MAX_PATH );
+    if ( !root_len || root_len >= MAX_PATH ) return;
+    content_package package{};
+    const bool loaded = content_load( root, &package ) && package.content;
+    CHECK( "hosted-dlc-content-loaded", loaded );
+    if ( !loaded ) return;
+    XPackageMountHandle mount = NULL;
+    mount_fixture_license denied;
+    denied.active = FALSE;
+    CHECK( "hosted-dlc-denied-before-projection", package_mount_create( package, mount_fixture_right( denied ), &mount ) == E_ACCESSDENIED &&
+           !mount && denied.closes == 1 );
+    mount_fixture_license license;
+    CHECK( "hosted-dlc-mount", package_mount_create( package, mount_fixture_right( license ), &mount ) == S_OK && mount );
+    if ( !mount ) return;
+    package_mount_owner owner{ package_mount_acquire( mount ) };
+    CHECK( "hosted-dlc-did-not-copy", owner.p && owner.p->projection.value != INVALID_SOCKET );
+    if ( !owner.p ) { package_mount_close( mount ); return; }
+    std::wstring path = owner.p->directory;
+    SIZE_T size = 0;
+    char api_path[MAX_PATH * 4];
+    CHECK( "hosted-dlc-api-returns-live-path", package_mount_path_size( mount, &size ) == S_OK && size > 1 &&
+           package_mount_path( mount, sizeof( api_path ), api_path ) == S_OK && strlen( api_path ) + 1 == size );
+    WCHAR original[MAX_PATH];
+    content_join( root, L"Stalker2\\Plugins\\gamefeatures\\S2_DLC1\\Content\\Paks\\WinGDK\\data.pak", original );
+    const std::wstring file = path + L"\\Stalker2\\Plugins\\gamefeatures\\S2_DLC1\\Content\\Paks\\WinGDK\\data.pak";
+    CHECK( "hosted-dlc-read-mapped", mount_fixture_bytes( file, "hosted payload" ) );
+    CHECK( "hosted-dlc-unmapped-hidden", GetFileAttributesW( ( path + L"\\appxmanifest.xml" ).c_str() ) == INVALID_FILE_ATTRIBUTES );
+    const DWORD attributes = GetFileAttributesW( file.c_str() );
+    CHECK( "hosted-dlc-file-is-ordinary-readonly", attributes != INVALID_FILE_ATTRIBUTES &&
+           ( attributes & FILE_ATTRIBUTE_READONLY ) && !( attributes & FILE_ATTRIBUTE_REPARSE_POINT ) );
+    HANDLE data = CreateFileW( file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL );
+    HANDLE mapping = data != INVALID_HANDLE_VALUE ? CreateFileMappingW( data, NULL, PAGE_READONLY, 0, 0, NULL ) : NULL;
+    void *bytes = mapping ? MapViewOfFile( mapping, FILE_MAP_READ, 0, 0, 14 ) : NULL;
+    CHECK( "hosted-dlc-memory-map", bytes && !memcmp( bytes, "hosted payload", 14 ) );
+    if ( bytes ) UnmapViewOfFile( bytes );
+    if ( mapping ) CloseHandle( mapping );
+    if ( data != INVALID_HANDLE_VALUE ) CloseHandle( data );
+    HANDLE write = CreateFileW( file.c_str(), GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
+    CHECK( "hosted-dlc-existing-asset-protected", write == INVALID_HANDLE_VALUE );
+    if ( write != INVALID_HANDLE_VALUE ) CloseHandle( write );
+    write_text( ( path + L"\\session-write.bin" ).c_str(), "temporary session output" );
+    CHECK( "hosted-dlc-new-session-file", mount_fixture_bytes( path + L"\\session-write.bin", "temporary session output" ) );
+    CHECK( "hosted-dlc-new-file-not-in-install", GetFileAttributesW( ( std::wstring( root ) + L"\\session-write.bin" ).c_str() ) == INVALID_FILE_ATTRIBUTES );
+    license.active = FALSE;
+    size = 1;
+    CHECK( "hosted-dlc-expired-license-no-path", package_mount_path_size( mount, &size ) == E_ACCESSDENIED && !size );
+    package_mount_release( owner.p );
+    owner.p = NULL;
+    package_mount_close( mount );
+    CHECK( "hosted-dlc-closed-original-intact", mount_fixture_bytes( original, "hosted payload" ) && license.closes == 1 );
+    CHECK( "hosted-dlc-close-unpublishes-view", GetFileAttributesW( path.c_str() ) == INVALID_FILE_ATTRIBUTES );
+}
+
 static void test_mount_projection()
 {
     configure( main_config );
@@ -1560,6 +1620,12 @@ int main( int argc, char **argv )
     {
         actual_runtime( argv[1], argc < 3 || strcmp( argv[2], "--kind-unknown" ) );
         printf( "CHUNK CHILD CHECKS %u FAILURES %u\n", checks, failures );
+        return failures ? 1 : 0;
+    }
+    if ( argc == 2 && !strcmp( argv[1], "--hosted-dlc-projection" ) )
+    {
+        test_hosted_projection();
+        printf( "HOSTED DLC CHECKS %u FAILURES %u\n", checks, failures );
         return failures ? 1 : 0;
     }
     GetTempPathW( MAX_PATH, temporary );
