@@ -925,20 +925,33 @@ TEST( NexusOptionalAbi, IXGameUiImpl4OriginalSlotsRemainCallable )
             HRESULT( WINAPI * )( void *self, XAsyncBlock *async, const char *titleText, const char *descriptionText,
                                  const char *defaultText, XGameUiTextEntryInputScope inputScope, UINT32 maxTextLength );
         auto call = reinterpret_cast<Function>( table[17] );
-        EXPECT_EQ( call( object, {}, {}, {}, {}, {}, {} ), E_NOTIMPL );
+        // A missing async block must be rejected before starting a dialog.
+        EXPECT_EQ( call( object, nullptr, "Title", "Description", "Default", XGameUiTextEntryInputScope::Default, 16 ),
+                   E_INVALIDARG );
     }
     {
         // Frozen original C table slot 18: x_game_ui_XGameUiShowTextEntryResultSize
         using Function = HRESULT( WINAPI * )( void *self, XAsyncBlock *async, UINT32 *resultTextBufferSize );
         auto call = reinterpret_cast<Function>( table[18] );
-        EXPECT_EQ( call( object, {}, {} ), E_NOTIMPL );
+        XAsyncBlock async{};
+        UINT32 size = 42;
+        EXPECT_EQ( call( object, nullptr, &size ), E_INVALIDARG );
+        EXPECT_EQ( size, 42u );
+        EXPECT_EQ( call( object, &async, nullptr ), E_INVALIDARG );
     }
     {
         // Frozen original C table slot 19: x_game_ui_XGameUiShowTextEntryResult
         using Function = HRESULT( WINAPI * )( void *self, XAsyncBlock *async, UINT32 resultTextBufferSize,
                                               char *resultTextBuffer, UINT32 *resultTextBufferUsed );
         auto call = reinterpret_cast<Function>( table[19] );
-        EXPECT_EQ( call( object, {}, {}, {}, {} ), E_NOTIMPL );
+        XAsyncBlock async{};
+        char text = 'x';
+        UINT32 used = 42;
+        EXPECT_EQ( call( object, nullptr, sizeof( text ), &text, &used ), E_INVALIDARG );
+        EXPECT_EQ( text, 'x' );
+        EXPECT_EQ( used, 42u );
+        EXPECT_EQ( call( object, &async, sizeof( text ), nullptr, &used ), E_INVALIDARG );
+        EXPECT_EQ( used, 42u );
     }
     {
         // Frozen original C table slot 20: __PADDING__
