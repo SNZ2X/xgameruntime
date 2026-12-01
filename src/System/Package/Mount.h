@@ -29,6 +29,8 @@ struct package_mount_plan
     UINT64 bytes = 0;
     UINT groups = 0;
 };
+#include "MountView.h"
+
 struct package_mount_find
 {
     HANDLE value = INVALID_HANDLE_VALUE;
@@ -400,6 +402,7 @@ struct package_mount_record
     std::string path;
     HANDLE anchor = INVALID_HANDLE_VALUE;
     BY_HANDLE_FILE_INFORMATION identity{};
+    package_view_stream projection;
 };
 static SRWLOCK package_mount_lock = SRWLOCK_INIT;
 static package_mount_record *package_mounts;
@@ -429,8 +432,8 @@ static void package_mount_release( package_mount_record *record )
         return;
     try
     {
-        if ( !record->directory.empty() && record->anchor != INVALID_HANDLE_VALUE &&
-             package_mount_same_directory( *record ) )
+        if ( record->projection.value == INVALID_SOCKET && !record->directory.empty() &&
+             record->anchor != INVALID_HANDLE_VALUE && package_mount_same_directory( *record ) )
             package_mount_remove( record->directory );
     }
     catch ( const std::bad_alloc & )
@@ -438,6 +441,7 @@ static void package_mount_release( package_mount_record *record )
     }
     if ( record->anchor != INVALID_HANDLE_VALUE )
         CloseHandle( record->anchor );
+    record->projection.finish( true );
     if ( record->right.context && record->right.close )
         record->right.close( record->right.context );
     delete record;
@@ -516,17 +520,26 @@ static HRESULT package_mount_create( const content_package &package, package_mou
         if ( length >= MAX_PATH || !content_absolute( temporary ) ||
              !package_mount_directory( temporary, L"", managed ) )
             return E_INVALIDARG;
-        BYTE nonce[16];
-        if ( BCryptGenRandom( NULL, nonce, sizeof( nonce ), BCRYPT_USE_SYSTEM_PREFERRED_RNG ) )
-            return E_FAIL;
-        wcscpy( name, L"XodusDlcMount-" );
-        for ( UINT i = 0; i < sizeof( nonce ); ++i )
-            swprintf( name + 14 + i * 2, 3, L"%02x", nonce[i] );
         WCHAR projected[MAX_PATH];
-        if ( !content_join( temporary, name, projected ) )
-            return E_INVALIDARG;
+        auto new_path = [&]() -> HRESULT {
+            BYTE nonce[16];
+            if ( BCryptGenRandom( NULL, nonce, sizeof( nonce ), BCRYPT_USE_SYSTEM_PREFERRED_RNG ) )
+                return E_FAIL;
+            wcscpy( name, L"XodusDlcMount-" );
+            for ( UINT i = 0; i < sizeof( nonce ); ++i )
+                swprintf( name + 14 + i * 2, 3, L"%02x", nonce[i] );
+            return content_join( temporary, name, projected ) ? S_OK : E_INVALIDARG;
+        };
+        if ( FAILED( hr = new_path() ) ) return hr;
+        for ( const auto &file : plan.files )
+            if ( wcslen( projected ) + 1 + file.destination.size() >= MAX_PATH ) return E_INVALIDARG;
+        if ( !right.valid( right.context ) ) return E_ACCESSDENIED;
+        const bool hosted = package_view_open( package, plan, name + 14, owner.p->projection );
+        /* A timed-out request may still be unwinding on the host. Never reuse
+         * its pathname for the fallback copy, even if it is not visible yet. */
+        if ( !hosted && FAILED( hr = new_path() ) ) return hr;
         owner.p->directory = projected;
-        if ( !CreateDirectoryW( owner.p->directory.c_str(), NULL ) )
+        if ( !hosted && !CreateDirectoryW( owner.p->directory.c_str(), NULL ) )
             return HRESULT_FROM_WIN32( GetLastError() );
         owner.p->anchor = CreateFileW( owner.p->directory.c_str(), FILE_READ_ATTRIBUTES,
                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
@@ -534,40 +547,46 @@ static HRESULT package_mount_create( const content_package &package, package_mou
         if ( owner.p->anchor == INVALID_HANDLE_VALUE ||
              !GetFileInformationByHandle( owner.p->anchor, &owner.p->identity ) )
         {
-            RemoveDirectoryW( owner.p->directory.c_str() );
+            if ( !hosted ) RemoveDirectoryW( owner.p->directory.c_str() );
             return E_FAIL;
         }
-        ULARGE_INTEGER available;
-        if ( !GetDiskFreeSpaceExW( owner.p->directory.c_str(), &available, NULL, NULL ) )
-            return HRESULT_FROM_WIN32( GetLastError() );
-        if ( available.QuadPart < plan.bytes )
-            return HRESULT_FROM_WIN32( ERROR_DISK_FULL );
-        for ( const auto &file : plan.files )
+        if ( !( owner.p->identity.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ) ||
+             ( owner.p->identity.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT ) )
+            return E_ACCESSDENIED;
+        if ( !hosted )
         {
-            if ( !right.valid( right.context ) )
-                return E_ACCESSDENIED;
-            SIZE_T separator = file.destination.rfind( L'\\' );
-            if ( separator != std::wstring::npos &&
-                 FAILED( hr = package_mount_make_directory( owner.p->directory,
-                                                            file.destination.substr( 0, separator ) ) ) )
-                return hr;
-            std::wstring target = owner.p->directory + L"\\" + file.destination;
-            if ( target.size() >= MAX_PATH )
-                return E_INVALIDARG;
-            DWORD attributes = GetFileAttributesW( file.source.c_str() );
-            if ( attributes == INVALID_FILE_ATTRIBUTES ||
-                 ( attributes & ( FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT ) ) )
-                return E_ACCESSDENIED;
-            if ( !CopyFileW( file.source.c_str(), target.c_str(), TRUE ) )
+            ULARGE_INTEGER available;
+            if ( !GetDiskFreeSpaceExW( owner.p->directory.c_str(), &available, NULL, NULL ) )
                 return HRESULT_FROM_WIN32( GetLastError() );
-            WIN32_FILE_ATTRIBUTE_DATA data{};
-            if ( !GetFileAttributesExW( target.c_str(), GetFileExInfoStandard, &data ) ||
-                 ( ( ( UINT64 )data.nFileSizeHigh << 32 ) | data.nFileSizeLow ) != file.bytes )
-                return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
-            if ( !SetFileAttributesW( target.c_str(), FILE_ATTRIBUTE_READONLY ) )
-                return HRESULT_FROM_WIN32( GetLastError() );
+            if ( available.QuadPart < plan.bytes )
+                return HRESULT_FROM_WIN32( ERROR_DISK_FULL );
+            for ( const auto &file : plan.files )
+            {
+                if ( !right.valid( right.context ) )
+                    return E_ACCESSDENIED;
+                SIZE_T separator = file.destination.rfind( L'\\' );
+                if ( separator != std::wstring::npos &&
+                     FAILED( hr = package_mount_make_directory( owner.p->directory,
+                                                                file.destination.substr( 0, separator ) ) ) )
+                    return hr;
+                std::wstring target = owner.p->directory + L"\\" + file.destination;
+                if ( target.size() >= MAX_PATH )
+                    return E_INVALIDARG;
+                DWORD attributes = GetFileAttributesW( file.source.c_str() );
+                if ( attributes == INVALID_FILE_ATTRIBUTES ||
+                     ( attributes & ( FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT ) ) )
+                    return E_ACCESSDENIED;
+                if ( !CopyFileW( file.source.c_str(), target.c_str(), TRUE ) )
+                    return HRESULT_FROM_WIN32( GetLastError() );
+                WIN32_FILE_ATTRIBUTE_DATA data{};
+                if ( !GetFileAttributesExW( target.c_str(), GetFileExInfoStandard, &data ) ||
+                     ( ( ( UINT64 )data.nFileSizeHigh << 32 ) | data.nFileSizeLow ) != file.bytes )
+                    return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+                if ( !SetFileAttributesW( target.c_str(), FILE_ATTRIBUTE_READONLY ) )
+                    return HRESULT_FROM_WIN32( GetLastError() );
+            }
         }
-        if ( !right.valid( right.context ) )
+        if ( !right.valid( right.context ) || !owner.p->projection.alive() )
             return E_ACCESSDENIED;
         int size =
             WideCharToMultiByte( CP_UTF8, WC_ERR_INVALID_CHARS, owner.p->directory.c_str(), -1, NULL, 0, NULL, NULL );
@@ -612,7 +631,8 @@ static HRESULT package_mount_path_size( XPackageMountHandle handle, SIZE_T *size
     package_mount_owner owner{ package_mount_acquire( handle ) };
     if ( !owner.p )
         return E_INVALIDARG;
-    if ( !owner.p->right.valid( owner.p->right.context ) || !package_mount_same_directory( *owner.p ) )
+    if ( !owner.p->right.valid( owner.p->right.context ) || !owner.p->projection.alive() ||
+         !package_mount_same_directory( *owner.p ) )
         return E_ACCESSDENIED;
     *size = owner.p->path.size() + 1;
     return S_OK;
@@ -627,7 +647,8 @@ static HRESULT package_mount_path( XPackageMountHandle handle, SIZE_T size, char
     package_mount_owner owner{ package_mount_acquire( handle ) };
     if ( !owner.p )
         return E_INVALIDARG;
-    if ( !owner.p->right.valid( owner.p->right.context ) || !package_mount_same_directory( *owner.p ) )
+    if ( !owner.p->right.valid( owner.p->right.context ) || !owner.p->projection.alive() ||
+         !package_mount_same_directory( *owner.p ) )
         return E_ACCESSDENIED;
     if ( size < owner.p->path.size() + 1 )
         return E_NOT_SUFFICIENT_BUFFER;
@@ -741,4 +762,168 @@ static HRESULT package_mount_legacy( const char *identifier, XPackageMountHandle
     if ( FAILED( hr ) )
         return hr;
     return package_mount_create( package, right, out );
+}
+
+/* This PC implementation follows the no-dialog mount path observed in
+ * Gaming Services 35.117: age group isn't a mount precondition. Do not
+ * manufacture parental consent or a Store license. Bind the request and its
+ * result to the same signed-in title user; the mount verifies the license. */
+static HRESULT package_mount_ui_user( UINT64 *xuid )
+{
+    IXUserImpl *users = NULL;
+    XUserHandle user = NULL;
+    *xuid = 0;
+    HRESULT hr = QueryApiImpl( CLSID_XUserImpl, IID_IXUserImpl, ( void ** )&users );
+    if ( FAILED( hr ) ) return hr;
+    hr = users->XUserFindUserByLocalId( XUserLocalId{ 1 }, &user );
+    if ( SUCCEEDED( hr ) ) hr = users->XUserGetId( user, xuid );
+    if ( SUCCEEDED( hr ) && !*xuid ) hr = E_ACCESSDENIED;
+    if ( user ) users->XUserCloseHandle( user );
+    users->Release();
+    return hr;
+}
+
+struct package_mount_async
+{
+    LONG refs = 1, started = 0, canceled = 0;
+    char identifier[33]{};
+    IXThreadingImpl *threading = NULL;
+    XAsyncBlock *async = NULL;
+    XPackageMountHandle mount = NULL;
+    HMODULE worker_module = NULL;
+    UINT64 xuid = 0;
+    HRESULT ( *verify )( UINT64 * ) = package_mount_ui_user;
+    HRESULT ( *mount_package )( const char *, XPackageMountHandle * ) = package_mount_legacy;
+};
+static const char package_mount_ui_identity{};
+
+static void package_mount_async_release( package_mount_async *context )
+{
+    if ( InterlockedDecrement( &context->refs ) ) return;
+    if ( context->mount ) package_mount_close( context->mount );
+    context->threading->Release();
+    delete context;
+}
+
+static BOOL package_mount_async_canceled( package_mount_async *context )
+{
+    return InterlockedCompareExchange( &context->canceled, 0, 0 ) != 0;
+}
+
+static HRESULT package_mount_ui_recheck( package_mount_async *context )
+{
+    UINT64 current = 0;
+    HRESULT hr = context->verify( &current );
+    if ( SUCCEEDED( hr ) && current != context->xuid ) return E_ACCESSDENIED;
+    return hr;
+}
+
+static DWORD WINAPI package_mount_async_worker( void *arg )
+{
+    auto context = static_cast<package_mount_async *>( arg );
+    HMODULE module = context->worker_module;
+    const HRESULT com = CoInitializeEx( NULL, COINIT_MULTITHREADED );
+    HRESULT hr = package_mount_async_canceled( context ) ? E_ABORT : com;
+    try
+    {
+        if ( SUCCEEDED( hr ) ) hr = context->verify( &context->xuid );
+        if ( SUCCEEDED( hr ) && !context->xuid ) hr = E_ACCESSDENIED;
+        if ( SUCCEEDED( hr ) && !package_mount_async_canceled( context ) )
+            hr = context->mount_package( context->identifier, &context->mount );
+        if ( SUCCEEDED( hr ) && !package_mount_async_canceled( context ) ) hr = package_mount_ui_recheck( context );
+    }
+    catch ( const std::bad_alloc & ) { hr = E_OUTOFMEMORY; }
+    if ( package_mount_async_canceled( context ) ) hr = E_ABORT;
+    if ( FAILED( hr ) && context->mount )
+    {
+        package_mount_close( context->mount );
+        context->mount = NULL;
+    }
+    /* Completion may synchronously collect and clean up the async result. The
+     * worker's own context and module references survive that callback. */
+    context->threading->XAsyncComplete( context->async, hr, SUCCEEDED( hr ) ? sizeof( XPackageMountHandle ) : 0 );
+    package_mount_async_release( context );
+    if ( SUCCEEDED( com ) ) CoUninitialize();
+    FreeLibraryAndExitThread( module, 0 );
+}
+
+static HRESULT WINAPI package_mount_async_provider( XAsyncOp op, const XAsyncProviderData *data )
+{
+    auto context = static_cast<package_mount_async *>( data->context );
+    switch ( op )
+    {
+    case XAsyncOp::Begin:
+        return context->threading->XAsyncSchedule( data->async, 0 );
+    case XAsyncOp::DoWork:
+    {
+        if ( InterlockedCompareExchange( &context->started, 1, 0 ) ) return E_PENDING;
+        if ( package_mount_async_canceled( context ) ) return E_ABORT;
+        if ( !GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                                 reinterpret_cast<const WCHAR *>( &package_mount_async_worker ),
+                                 &context->worker_module ) ) return HRESULT_FROM_WIN32( GetLastError() );
+        context->async = data->async;
+        InterlockedIncrement( &context->refs );
+        HANDLE worker = CreateThread( NULL, 0, package_mount_async_worker, context, 0, NULL );
+        if ( !worker )
+        {
+            HRESULT hr = HRESULT_FROM_WIN32( GetLastError() );
+            FreeLibrary( context->worker_module );
+            package_mount_async_release( context );
+            return hr;
+        }
+        CloseHandle( worker );
+        return E_PENDING;
+    }
+    case XAsyncOp::GetResult:
+    {
+        if ( !data->buffer || data->bufferSize < sizeof( context->mount ) || !context->mount ) return E_INVALIDARG;
+        HRESULT hr = package_mount_ui_recheck( context );
+        if ( FAILED( hr ) ) return hr;
+        SIZE_T size;
+        if ( FAILED( hr = package_mount_path_size( context->mount, &size ) ) ) return hr;
+        memcpy( data->buffer, &context->mount, sizeof( context->mount ) );
+        context->mount = NULL;
+        return S_OK;
+    }
+    case XAsyncOp::Cancel:
+        /* The legacy mount owns the worker until license acquisition or file
+         * projection returns. Never publish its handle on cancellation. */
+        InterlockedExchange( &context->canceled, TRUE );
+        return S_OK;
+    case XAsyncOp::Cleanup:
+        package_mount_async_release( context );
+        return S_OK;
+    default:
+        return E_NOTIMPL;
+    }
+}
+
+static HRESULT package_mount_ui_begin( const char *identifier, XAsyncBlock *async )
+{
+    if ( !async || !chunks_identifier( identifier ) ) return E_INVALIDARG;
+    auto context = new ( std::nothrow ) package_mount_async;
+    if ( !context ) return E_OUTOFMEMORY;
+    memcpy( context->identifier, identifier, sizeof( context->identifier ) );
+    HRESULT hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&context->threading );
+    if ( FAILED( hr ) )
+    {
+        delete context;
+        return hr;
+    }
+    hr = context->threading->XAsyncBegin( async, context, &package_mount_ui_identity, "XPackageMountWithUiAsync",
+                                          package_mount_async_provider );
+    if ( FAILED( hr ) ) package_mount_async_release( context );
+    return hr;
+}
+
+static HRESULT package_mount_ui_result( XAsyncBlock *async, XPackageMountHandle *mount )
+{
+    if ( mount ) *mount = NULL;
+    if ( !async || !mount ) return E_INVALIDARG;
+    IXThreadingImpl *threading;
+    HRESULT hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&threading );
+    if ( FAILED( hr ) ) return hr;
+    hr = threading->XAsyncGetResult( async, &package_mount_ui_identity, sizeof( *mount ), mount, NULL );
+    threading->Release();
+    return hr;
 }
