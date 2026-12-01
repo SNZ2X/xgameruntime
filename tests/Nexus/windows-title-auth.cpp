@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 #include "../../src/private.h"
 #include <atomic>
+#include <memory>
 /* The final back-off slice is followed by a real scheduler wake-up that a
  * unit test cannot reproduce deterministically, so the signed retry test
  * routes only this translation unit's Sleep calls through a test seam and
@@ -19,17 +20,30 @@ static void WINAPI title_test_sleep( DWORD milliseconds )
     else
         Sleep( milliseconds );
 }
-static unsigned failures, checks;
+static std::atomic<unsigned> failures{}, checks{};
 #define CHECK( v )                                                                                                     \
     do                                                                                                                 \
     {                                                                                                                  \
-        ++checks;                                                                                                      \
+        checks.fetch_add( 1, std::memory_order_relaxed );                                                              \
         if ( !( v ) )                                                                                                  \
         {                                                                                                              \
-            ++failures;                                                                                                \
+            failures.fetch_add( 1, std::memory_order_relaxed );                                                        \
             printf( "FAIL line %u\n", __LINE__ );                                                                      \
         }                                                                                                              \
     } while ( 0 )
+
+struct ReleaseUser
+{
+    void operator()( XUser *user ) const { user->Release(); }
+};
+
+static std::unique_ptr<XUser, ReleaseUser> CreateUser( UserTransport &transport )
+{
+    std::unique_ptr<XUser, ReleaseUser> user( new XUser( transport ) );
+    // Keep an owning reference while SilentUserTickets borrows its own.
+    user->AddRef();
+    return user;
+}
 class TitleTransport : public UserTransport
 {
 public:
@@ -178,7 +192,8 @@ int main()
     for ( unsigned mode = 0; mode < 5; ++mode )
     {
         TitleTransport transport;
-        XUser user( transport );
+        auto ownedUser = CreateUser( transport );
+        XUser &user = *ownedUser;
         CHECK( user.Initialize( XUserAddOptions::AddDefaultUserSilently ) == S_OK );
         user.deviceToken = strdup( "synthetic-device" );
         if ( mode == 1 )
@@ -207,7 +222,8 @@ int main()
     }
     {
         LegacyInitTransport transport;
-        XUser user( transport );
+        auto ownedUser = CreateUser( transport );
+        XUser &user = *ownedUser;
         CHECK( user.Initialize( XUserAddOptions::AddDefaultUserSilently ) == S_OK );
         CHECK( user.InitializeNetwork( XUserAddOptions::AddDefaultUserSilently ) == S_OK );
         CHECK( transport.requests == 1 && transport.titleXstsRequests == 1 && transport.sawTitleAuthorization );
@@ -217,7 +233,8 @@ int main()
     }
     {
         TitleTransport transport;
-        XUser user( transport );
+        auto ownedUser = CreateUser( transport );
+        XUser &user = *ownedUser;
         user.cancelled = true;
         CHECK( windows_title_auth( &user ) == E_ABORT );
         CHECK( transport.requests == 0 );
@@ -228,7 +245,8 @@ int main()
         TitleTransport transport;
         transport.status = 500;
         transport.cancelOnRequest = true;
-        XUser user( transport );
+        auto ownedUser = CreateUser( transport );
+        XUser &user = *ownedUser;
         CHECK( user.Initialize( XUserAddOptions::AddDefaultUserSilently ) == S_OK );
         user.deviceToken = strdup( "synthetic-device" );
         transport.owner = &user;
@@ -242,7 +260,8 @@ int main()
     {
         LegacyInitTransport transport;
         transport.cancelOnXsts = true;
-        XUser user( transport );
+        auto ownedUser = CreateUser( transport );
+        XUser &user = *ownedUser;
         transport.owner = &user;
         CHECK( user.Initialize( XUserAddOptions::AddDefaultUserSilently ) == S_OK );
         CHECK( user.InitializeNetwork( XUserAddOptions::AddDefaultUserSilently ) == E_ABORT );
@@ -256,7 +275,8 @@ int main()
         LegacyInitTransport transport;
         transport.status = 500;
         transport.cancelOnRequest = true;
-        XUser user( transport );
+        auto ownedUser = CreateUser( transport );
+        XUser &user = *ownedUser;
         transport.owner = &user;
         CHECK( user.Initialize( XUserAddOptions::AddDefaultUserSilently ) == S_OK );
         CHECK( user.InitializeNetwork( XUserAddOptions::AddDefaultUserSilently ) == E_ABORT );
@@ -270,7 +290,8 @@ int main()
     {
         LegacyInitTransport transport;
         transport.xid = "999999999";
-        XUser user( transport );
+        auto ownedUser = CreateUser( transport );
+        XUser &user = *ownedUser;
         CHECK( user.Initialize( XUserAddOptions::AddDefaultUserSilently ) == S_OK );
         CHECK( user.InitializeNetwork( XUserAddOptions::AddDefaultUserSilently ) == S_OK );
         CHECK( transport.requests == 1 && transport.titleXstsRequests == 1 );
@@ -287,7 +308,8 @@ int main()
         transport.includeXid = includeXid;
         transport.xid = "123456789x";
         if ( !includeXid ) transport.xid.clear();
-        XUser user( transport );
+        auto ownedUser = CreateUser( transport );
+        XUser &user = *ownedUser;
         CHECK( user.Initialize( XUserAddOptions::AddDefaultUserSilently ) == S_OK );
         CHECK( user.InitializeNetwork( XUserAddOptions::AddDefaultUserSilently ) == S_OK );
         CHECK( transport.discoveryRequests == 1 && transport.sawSisuDiscovery && !transport.sawTitleDiscovery );
@@ -300,7 +322,8 @@ int main()
     {
         LegacyInitTransport transport;
         transport.status = 403;
-        XUser user( transport );
+        auto ownedUser = CreateUser( transport );
+        XUser &user = *ownedUser;
         CHECK( user.Initialize( XUserAddOptions::AddDefaultUserSilently ) == S_OK );
         CHECK( user.InitializeNetwork( XUserAddOptions::AddDefaultUserSilently ) == S_OK );
         CHECK( transport.requests == 1 && transport.titleXstsRequests == 0 );
@@ -315,7 +338,8 @@ int main()
         LegacyInitTransport transport;
         transport.sisuTitleBound = true;
         transport.status = 403;
-        XUser user( transport );
+        auto ownedUser = CreateUser( transport );
+        XUser &user = *ownedUser;
         CHECK( user.Initialize( XUserAddOptions::AddDefaultUserSilently ) == S_OK );
         CHECK( user.InitializeNetwork( XUserAddOptions::AddDefaultUserSilently ) == S_OK );
         CHECK( transport.requests == 1 && transport.titleXstsRequests == 0 );
@@ -330,7 +354,8 @@ int main()
     {
         TitleTransport transport;
         transport.retryOnce = true;
-        XUser user( transport );
+        auto ownedUser = CreateUser( transport );
+        XUser &user = *ownedUser;
         CHECK( user.Initialize( XUserAddOptions::AddDefaultUserSilently ) == S_OK );
         user.deviceToken = strdup( "synthetic-device" );
         title_test_sleep_target = &user;
@@ -349,7 +374,8 @@ int main()
         LegacyInitTransport transport;
         transport.sisuTitleBound = true;
         transport.refuseTitleDiscovery = true;
-        XUser user( transport );
+        auto ownedUser = CreateUser( transport );
+        XUser &user = *ownedUser;
         CHECK( user.Initialize( XUserAddOptions::AddDefaultUserSilently ) == S_OK );
         CHECK( user.InitializeNetwork( XUserAddOptions::AddDefaultUserSilently ) == S_OK );
         CHECK( transport.requests == 1 && transport.titleXstsRequests == 1 );
@@ -365,7 +391,8 @@ int main()
     {
         LegacyInitTransport transport;
         transport.refuseTitleDiscovery = true;
-        XUser user( transport );
+        auto ownedUser = CreateUser( transport );
+        XUser &user = *ownedUser;
         CHECK( user.Initialize( XUserAddOptions::AddDefaultUserSilently ) == S_OK );
         CHECK( user.InitializeNetwork( XUserAddOptions::AddDefaultUserSilently ) == S_OK );
         CHECK( transport.discoveryRequests == 2 && transport.titleDiscoveryRequests == 1 );
@@ -384,7 +411,8 @@ int main()
                                           R"({"Protocol":"https"}]})";
         transport.sisuDiscoveryPayload =
             R"({"SignaturePolicies":[],"EndPoints":[{"Protocol":"https","Host":"sisu-host"}]})";
-        XUser user( transport );
+        auto ownedUser = CreateUser( transport );
+        XUser &user = *ownedUser;
         CHECK( user.Initialize( XUserAddOptions::AddDefaultUserSilently ) == S_OK );
         CHECK( user.InitializeNetwork( XUserAddOptions::AddDefaultUserSilently ) == S_OK );
         CHECK( transport.discoveryRequests == 2 && transport.titleDiscoveryRequests == 1 );
@@ -401,7 +429,8 @@ int main()
     {
         LegacyInitTransport transport;
         transport.cancelTitleDiscovery = true;
-        XUser user( transport );
+        auto ownedUser = CreateUser( transport );
+        XUser &user = *ownedUser;
         transport.owner = &user;
         CHECK( user.Initialize( XUserAddOptions::AddDefaultUserSilently ) == S_OK );
         CHECK( user.InitializeNetwork( XUserAddOptions::AddDefaultUserSilently ) == E_ABORT );
@@ -429,6 +458,7 @@ int main()
         CHECK( !legacy_title_eligible( nullptr ) );
     }
     CoUninitialize();
-    printf( "CHECKS %u FAILURES %u\n", checks, failures );
-    return failures ? 1 : 0;
+    const auto failureCount = failures.load( std::memory_order_relaxed );
+    printf( "CHECKS %u FAILURES %u\n", checks.load( std::memory_order_relaxed ), failureCount );
+    return failureCount ? 1 : 0;
 }
