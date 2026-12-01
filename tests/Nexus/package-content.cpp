@@ -539,6 +539,40 @@ static void test_mount_ui( const content_package &package )
     hr = threads->XTaskQueueCreate( XTaskQueueDispatchMode::Manual, XTaskQueueDispatchMode::Manual, &queue );
     CHECK( "mount-ui-queue", SUCCEEDED( hr ) && queue );
     if ( !queue ) { threads->Release(); return; }
+    /* Force a worker reference to outlive result retrieval. Rejection must
+     * retire the projection even though provider cleanup cannot destroy the
+     * context until the worker returns from XAsyncComplete. */
+    for ( const bool revoke : { false, true } )
+    {
+        mount_fixture_license license;
+        auto *context = new package_mount_async;
+        context->threading = threads;
+        threads->AddRef();
+        InterlockedIncrement( &context->refs ); /* Outstanding worker reference. */
+        context->xuid = 7;
+        context->verify = ui_fixture_verify;
+        ui_verify_calls = 1;
+        ui_next_xuid = revoke ? 7 : 0;
+        const HRESULT created = package_mount_create( package, mount_fixture_right( license ), &context->mount );
+        CHECK( "mount-ui-rejection-fixture-created", created == S_OK && context->mount );
+        if ( SUCCEEDED( created ) && context->mount )
+        {
+            license.active = !revoke;
+            const XPackageMountHandle rejected = context->mount;
+            XPackageMountHandle output = NULL;
+            XAsyncProviderData data{};
+            data.context = context;
+            data.buffer = &output;
+            data.bufferSize = sizeof( output );
+            CHECK( "mount-ui-rejection-with-worker-ref", package_mount_async_provider( XAsyncOp::GetResult, &data ) == E_ACCESSDENIED && !output );
+            CHECK( "mount-ui-rejection-retires-before-worker-release", license.closes == 1 && !context->mount );
+            SIZE_T size = 0;
+            CHECK( "mount-ui-rejected-handle-retired", package_mount_path_size( rejected, &size ) == E_INVALIDARG );
+        }
+        package_mount_async_release( context );
+        package_mount_async_release( context );
+        CHECK( "mount-ui-rejection-releases-license-once", license.closes == 1 );
+    }
     ui_fixture_package = &package;
     enum scenario { success, switched_user, no_identity, cancel_early, cancel_running,
                     no_runtime_user, no_license, revoked, signed_out, scenario_count };
