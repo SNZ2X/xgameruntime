@@ -2406,3 +2406,210 @@ TEST( NexusEndpointWildcards, ExactHostKeepsPrecedenceAndAudience )
     EXPECT_EQ( EndpointAudience( user.get(), "https://exact.wild.example.invalid/" ), "https://exact.example.invalid/" );
     EXPECT_EQ( EndpointAudience( user.get(), "https://other.wild.example.invalid/" ), WildcardAudience );
 }
+
+/* Issue #666: an endpoint configured with neither TokenType nor a signature
+ * policy explicitly requires neither a token nor a signature. The provider
+ * must complete with the documented E_GAMEUSER_NO_TOKEN_REQUIRED instead of
+ * succeeding with a null token. Every request below runs over the in-memory
+ * loopback transport fixture: no account, network, backend or game. */
+namespace
+{
+std::string TokenPolicyEndpoints()
+{
+    return R"({"SignaturePolicies":[{"Version":1,"MaxBodyBytes":1024}],"EndPoints":[)"
+           R"({"Protocol":"https","Host":"service.example.invalid","Path":"/api","RelyingParty":"https://service.example.invalid/","TokenType":"JWT","SignaturePolicyIndex":0},)"
+           R"({"Protocol":"https","Host":"signature.example.invalid","Path":"/api","RelyingParty":"https://signature.example.invalid/","SignaturePolicyIndex":0},)"
+           R"({"Protocol":"https","Host":"none.example.invalid","Path":"/api","RelyingParty":"https://none.example.invalid/"}]})";
+}
+
+struct TokenRequestOutcome
+{
+    HRESULT status = E_PENDING;
+    HRESULT resultSize = E_FAIL;
+    SIZE_T size = 0;
+    std::wstring token, signature;
+};
+
+/* One public token request on a manual queue. Completion is dispatched before
+ * the waiting status query, because a waiting query only returns after the
+ * completion callback has run. */
+TokenRequestOutcome RunTokenRequest( XUserImpl &api, XUser *user, bool wide, const char *url )
+{
+    TokenRequestOutcome outcome;
+    IXThreadingImpl *threads = nullptr;
+    XTaskQueueHandle queue = nullptr;
+    if ( FAILED( QueryApiImpl( CLSID_XThreadingImpl, __uuidof( IXThreadingImpl ), reinterpret_cast<void **>( &threads ) ) ) )
+        return outcome;
+    if ( FAILED( threads->XTaskQueueCreate( XTaskQueueDispatchMode::Manual, XTaskQueueDispatchMode::Manual, &queue ) ) )
+    {
+        threads->Release();
+        return outcome;
+    }
+    XAsyncBlock block{};
+    block.queue = queue;
+    const auto options = XUserGetTokenAndSignatureOptions::None;
+    HRESULT started;
+    if ( wide )
+    {
+        const std::wstring wideUrl( url, url + strlen( url ) );
+        started = api.XUserGetTokenAndSignatureUtf16Async( user, options, L"GET", wideUrl.c_str(), 0, nullptr, 0,
+                                                           nullptr, &block );
+    }
+    else
+        started = api.XUserGetTokenAndSignatureAsync( user, options, "GET", url, 0, nullptr, 0, nullptr, &block );
+    EXPECT_EQ( started, S_OK ) << url;
+    if ( SUCCEEDED( started ) )
+    {
+        EXPECT_TRUE( threads->XTaskQueueDispatch( queue, XTaskQueuePort::Work, 5000 ) ) << url;
+        /* Without a completion callback the manual Completion port carries no
+         * work and the waiting query returns as soon as the worker completes. */
+        outcome.status = threads->XAsyncGetStatus( &block, TRUE );
+        outcome.resultSize = threads->XAsyncGetResultSize( &block, &outcome.size );
+        if ( SUCCEEDED( outcome.status ) )
+        {
+            std::vector<BYTE> bytes( outcome.size + 16, 0x7f );
+            if ( wide )
+            {
+                XUserGetTokenAndSignatureUtf16Data *result = nullptr;
+                EXPECT_EQ( api.XUserGetTokenAndSignatureUtf16Result( &block, outcome.size, bytes.data(), &result,
+                                                                     nullptr ),
+                           S_OK );
+                if ( result )
+                {
+                    if ( result->token && result->tokenCount )
+                        outcome.token.assign( result->token, result->tokenCount - 1 );
+                    if ( result->signature && result->signatureCount )
+                        outcome.signature.assign( result->signature, result->signatureCount - 1 );
+                }
+            }
+            else
+            {
+                XUserGetTokenAndSignatureData *result = nullptr;
+                EXPECT_EQ( api.XUserGetTokenAndSignatureResult( &block, outcome.size, bytes.data(), &result, nullptr ),
+                           S_OK );
+                if ( result )
+                {
+                    if ( result->token && result->tokenSize )
+                        outcome.token.assign( result->token, result->token + result->tokenSize - 1 );
+                    if ( result->signature && result->signatureSize )
+                        outcome.signature.assign( result->signature, result->signature + result->signatureSize - 1 );
+                }
+            }
+        }
+    }
+    while ( threads->XTaskQueueDispatch( queue, XTaskQueuePort::Completion, 0 ) )
+    {
+    }
+    threads->XTaskQueueCloseHandle( queue );
+    threads->Release();
+    return outcome;
+}
+
+/* Merges the fixture metadata into the production endpoint table and checks
+ * the requested entry: the token-bearing entry keeps its JWT token type and
+ * policy, the signature-only entry keeps policy without a token type, and the
+ * third entry has neither. */
+void LoadTokenPolicyEndpoints( XUser *user, const char *tokenUrl, const char *signatureUrl, const char *noneUrl )
+{
+    const auto metadata = TokenPolicyEndpoints();
+    user->initResult = S_OK;
+    user->initDone = TRUE;
+    ASSERT_EQ( user->LoadEndpoints( reinterpret_cast<const BYTE *>( metadata.data() ), metadata.size() ), S_OK );
+    endpoint token{}, signature{}, none{};
+    ASSERT_EQ( user->GetEndpointInfo( tokenUrl, &token ), S_OK ) << tokenUrl;
+    ASSERT_EQ( user->GetEndpointInfo( signatureUrl, &signature ), S_OK ) << signatureUrl;
+    ASSERT_EQ( user->GetEndpointInfo( noneUrl, &none ), S_OK ) << noneUrl;
+    ASSERT_NE( token.tokenType, nullptr );
+    ASSERT_STREQ( WindowsGetStringRawBuffer( token.tokenType, nullptr ), L"JWT" );
+    ASSERT_NE( token.policy, nullptr );
+    ASSERT_EQ( signature.tokenType, nullptr );
+    ASSERT_NE( signature.policy, nullptr );
+    ASSERT_EQ( none.tokenType, nullptr );
+    ASSERT_EQ( none.policy, nullptr );
+}
+}
+
+TEST( NexusTokenEndpointPolicy, ExplicitNoTokenNoSignatureEndpointReportsNoTokenRequired )
+{
+    Apartment apartment;
+    SyntheticTransport transport;
+    transport.currentEndpoints = TokenPolicyEndpoints();
+    XUserImpl api( transport );
+    auto user = CreateUser( transport );
+    LoadTokenPolicyEndpoints( user.get(), "https://service.example.invalid/api", "https://signature.example.invalid/api",
+                              "https://none.example.invalid/api" );
+    EXPECT_EQ( transport.backendCalls, 0u );
+    EXPECT_EQ( transport.httpCalls, 0u );
+    EXPECT_EQ( transport.rawCalls.load(), 0u );
+    for ( bool wide : { false, true } )
+    {
+        const auto outcome = RunTokenRequest( api, user.get(), wide, "https://none.example.invalid/api" );
+        EXPECT_EQ( outcome.status, E_GAMEUSER_NO_TOKEN_REQUIRED ) << ( wide ? "utf16" : "ansi" );
+        EXPECT_EQ( outcome.resultSize, E_GAMEUSER_NO_TOKEN_REQUIRED ) << ( wide ? "utf16" : "ansi" );
+        EXPECT_EQ( outcome.size, 0u ) << ( wide ? "utf16" : "ansi" );
+    }
+    EXPECT_EQ( transport.backendCalls, 0u );
+    EXPECT_EQ( transport.rawCalls.load(), 0u );
+}
+
+TEST( NexusTokenEndpointPolicy, TokenBearingAndSignatureOnlyEndpointsStillReturnTheirResults )
+{
+    Apartment apartment;
+    SyntheticTransport transport;
+    transport.currentEndpoints = TokenPolicyEndpoints();
+    XUserImpl api( transport );
+    auto user = CreateUser( transport );
+    ASSERT_EQ( user->InitializeNetwork( XUserAddOptions::AddDefaultUserSilently ), S_OK );
+    LoadTokenPolicyEndpoints( user.get(), "https://service.example.invalid/api", "https://signature.example.invalid/api",
+                              "https://none.example.invalid/api" );
+    transport.rawCalls = 0;
+    for ( bool wide : { false, true } )
+    {
+        const auto where = wide ? "utf16" : "ansi";
+        const auto tokenAndSignature = RunTokenRequest( api, user.get(), wide, "https://service.example.invalid/api" );
+        EXPECT_EQ( tokenAndSignature.status, S_OK ) << where;
+        EXPECT_EQ( tokenAndSignature.resultSize, S_OK ) << where;
+        EXPECT_FALSE( tokenAndSignature.token.empty() ) << where;
+        EXPECT_EQ( tokenAndSignature.signature.size(), 104u ) << where;
+
+        const auto signatureOnly = RunTokenRequest( api, user.get(), wide, "https://signature.example.invalid/api" );
+        EXPECT_EQ( signatureOnly.status, S_OK ) << where;
+        EXPECT_EQ( signatureOnly.resultSize, S_OK ) << where;
+        EXPECT_TRUE( signatureOnly.token.empty() ) << where;
+        EXPECT_EQ( signatureOnly.signature.size(), 104u ) << where;
+    }
+    EXPECT_NE( transport.rawCalls.load(), 0u );
+    EXPECT_EQ( transport.unexpected, 0u );
+}
+
+TEST( NexusTokenEndpointPolicy, UnmatchedUrlKeepsTheDocumentedFallbackAudience )
+{
+    /* The fixture table has no 007-style entry, so this URL matches nothing.
+     * The production fallback then keeps the https://<host>/ JWT audience and
+     * must not turn into E_GAMEUSER_NO_TOKEN_REQUIRED. */
+    Apartment apartment;
+    SyntheticTransport transport;
+    transport.currentEndpoints = R"({"EndPoints":[{"Protocol":"https","Host":"service.example.invalid","Path":"/api","RelyingParty":"https://service.example.invalid/","TokenType":"JWT"}]})";
+    XUserImpl api( transport );
+    auto user = CreateUser( transport );
+    ASSERT_EQ( user->InitializeNetwork( XUserAddOptions::AddDefaultUserSilently ), S_OK );
+    /* The asynchronous user completion marks the sign-in ready; this fixture
+     * drives the network phase directly, so mark it here. */
+    user->initResult = S_OK;
+    user->initDone = TRUE;
+    ASSERT_EQ( user->LoadEndpoints( reinterpret_cast<const BYTE *>( transport.currentEndpoints.data() ),
+                                    transport.currentEndpoints.size() ),
+               S_OK );
+    endpoint info{};
+    ASSERT_TRUE( FAILED( user->GetEndpointInfo( "https://none.example.invalid/api", &info ) ) );
+    ASSERT_EQ( transport.rawCalls.load(), 0u );
+    for ( bool wide : { false, true } )
+    {
+        const auto outcome = RunTokenRequest( api, user.get(), wide, "https://none.example.invalid/api" );
+        EXPECT_EQ( outcome.status, S_OK ) << ( wide ? "utf16" : "ansi" );
+        EXPECT_FALSE( outcome.token.empty() ) << ( wide ? "utf16" : "ansi" );
+        EXPECT_TRUE( outcome.signature.empty() ) << ( wide ? "utf16" : "ansi" );
+    }
+    EXPECT_GT( transport.rawCalls.load(), 0u );
+    EXPECT_EQ( transport.unexpected, 0u );
+}
