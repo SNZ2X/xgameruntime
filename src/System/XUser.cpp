@@ -2439,6 +2439,7 @@ static HRESULT WINAPI token_signature_phase( XAsyncOp op, const XAsyncProviderDa
     case XAsyncOp::DoWork:
     {
         HSTRING ownedParty = nullptr, ownedType = nullptr;
+        BOOLEAN configured = FALSE;
         auth_metadata( "get-token-begin", context->user, E_PENDING, 0, TRUE, !!context->user->titleToken );
         if ( FAILED( hr = ( context->user )->GetEndpointInfo( context->url, &info ) ) )
         {
@@ -2447,6 +2448,18 @@ static HRESULT WINAPI token_signature_phase( XAsyncOp op, const XAsyncProviderDa
                  FAILED( hr = WindowsCreateString( L"JWT", 3, &ownedType ) ) ) goto complete;
             info.relyingParty = ownedParty;
             info.tokenType = ownedType;
+            /* Only the unmatched-URL fallback above leaves this FALSE. */
+        }
+        else configured = TRUE;
+        /* A configured endpoint with neither a token type nor a signature
+         * policy explicitly requires neither, so report the documented
+         * "no token required" instead of succeeding with a null token. The
+         * unmatched-URL fallback keeps its existing JWT audience behaviour.
+         * https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/system/xuser/xuser_members */
+        if ( configured && !info.tokenType && !info.policy )
+        {
+            hr = E_GAMEUSER_NO_TOKEN_REQUIRED;
+            goto complete;
         }
         if ( info.tokenType &&
              FAILED( hr = ( context->user )

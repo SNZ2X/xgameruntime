@@ -93,7 +93,7 @@ struct content_package
     UINT32 allowed_count;
     XVersion version;
     char display[256], description[1024], publisher[256];
-    BOOL content;
+    BOOL content, extracted_layout;
 };
 struct content_snapshot
 {
@@ -379,8 +379,53 @@ static BOOL content_directory( const WCHAR *root, const WCHAR *relative, WCHAR *
 enum content_layout_coordinate
 {
     CONTENT_LAYOUT_SOURCE = 0,
-    CONTENT_LAYOUT_DESTINATION = 1
+    CONTENT_LAYOUT_DESTINATION = 1,
+    CONTENT_LAYOUT_EXTRACTED = 2
 };
+
+/* A deployed desktop DLC can omit the packaging-only Launch XVD and flatten
+ * the DelocalizedESM directory. Keep both rules narrow and shared with the
+ * mount planner and chunk monitors; neither changes package licensing. */
+static BOOL content_extracted_group( xmlNodePtr node, const char *destination )
+{
+    char source_path[MAX_PATH], destination_path[MAX_PATH];
+    return !node->children && !xmlHasProp( node, BAD_CAST "Exclude" ) &&
+           content_layout_location( node, "SourcePath", source_path, sizeof( source_path ) ) && !*source_path &&
+           content_layout_location( node, "DestinationPath", destination_path, sizeof( destination_path ) ) &&
+           !stricmp( destination_path, destination );
+}
+
+static BOOL content_flat_esm_group( xmlNodePtr node, const char *prefix, const char *leaf )
+{
+    SIZE_T length = strlen( leaf );
+    return length >= 4 && !stricmp( leaf + length - 4, ".esm" ) && !stricmp( prefix, "DelocalizedESM" ) &&
+           content_extracted_group( node, "Data" );
+}
+
+static BOOL content_optional_launch_xvd( xmlNodePtr node, const char *prefix, const char *leaf )
+{
+    char marker[16];
+    return !*prefix && !stricmp( leaf, "*.xvd" ) && content_extracted_group( node, "" ) &&
+           node->parent && node->parent->type == XML_ELEMENT_NODE &&
+           !strcmp( ( const char * )node->parent->name, "Chunk" ) &&
+           content_text( node->parent, "Marker", marker, sizeof( marker ) ) && !strcmp( marker, "Launch" );
+}
+
+/* Only a missing last component may select the flat tree. Existing empty,
+ * non-directory, or linked prefixes must not be hidden by that fallback. */
+static BOOL content_esm_directory( const WCHAR *root, const WCHAR *destination, WCHAR *out )
+{
+    WCHAR declared[MAX_PATH];
+    DWORD attributes = GetFileAttributesW( root );
+    if ( attributes == INVALID_FILE_ATTRIBUTES || ( attributes & FILE_ATTRIBUTE_REPARSE_POINT ) ||
+         !content_directory( root, destination, out ) || !content_join( out, L"DelocalizedESM", declared ) )
+        return FALSE;
+    attributes = GetFileAttributesW( declared );
+    if ( attributes == INVALID_FILE_ATTRIBUTES ) return GetLastError() == ERROR_FILE_NOT_FOUND;
+    if ( !( attributes & FILE_ATTRIBUTE_DIRECTORY ) || ( attributes & FILE_ATTRIBUTE_REPARSE_POINT ) ) return FALSE;
+    wcscpy( out, declared );
+    return TRUE;
+}
 
 /* Validate every declaration before any tree is inspected, so an invalid path
  * cannot hide behind the other coordinate. A build SourcePath is accepted only
@@ -452,31 +497,49 @@ static BOOL content_layout_files( const WCHAR *root, xmlNodePtr node, UINT depth
             if ( !MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS, location, -1, relative, MAX_PATH ) ) return FALSE;
             for ( part = relative; *part; ++part )
                 if ( *part == '/' ) *part = '\\';
-            if ( prefix[0] )
+            if ( coordinate == CONTENT_LAYOUT_EXTRACTED && content_flat_esm_group( node, prefix, suffix ) )
             {
-                WCHAR literal[MAX_PATH];
-                if ( !MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS, prefix, -1, literal, MAX_PATH ) ) return FALSE;
-                for ( part = literal; *part; ++part )
-                    if ( *part == '/' ) *part = '\\';
-                if ( relative[0] && wcslen( relative ) + wcslen( literal ) + 2 > MAX_PATH ) return FALSE;
-                if ( relative[0] ) wcscat( relative, L"\\" );
-                wcscat( relative, literal );
+                if ( !content_esm_directory( root, relative, directory ) ) return FALSE;
             }
-            if ( !content_directory( root, relative, directory ) ) return FALSE;
+            else
+            {
+                if ( prefix[0] )
+                {
+                    WCHAR literal[MAX_PATH];
+                    if ( !MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS, prefix, -1, literal, MAX_PATH ) ) return FALSE;
+                    for ( part = literal; *part; ++part )
+                        if ( *part == '/' ) *part = '\\';
+                    if ( relative[0] && wcslen( relative ) + wcslen( literal ) + 2 > MAX_PATH ) return FALSE;
+                    if ( relative[0] ) wcscat( relative, L"\\" );
+                    wcscat( relative, literal );
+                }
+                if ( !content_directory( root, relative, directory ) ) return FALSE;
+            }
             if ( !MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS, suffix, -1, leaf, MAX_PATH ) ) return FALSE;
             for ( part = leaf; *part; ++part )
                 if ( *part == '/' ) *part = '\\';
             if ( !content_join( directory, leaf, pattern ) ) return FALSE;
-            if ( ( find = FindFirstFileW( pattern, &data ) ) == INVALID_HANDLE_VALUE ) return FALSE;
+            const BOOL optional = coordinate == CONTENT_LAYOUT_EXTRACTED && content_optional_launch_xvd( node, prefix, suffix );
+            if ( ( find = FindFirstFileW( pattern, &data ) ) == INVALID_HANDLE_VALUE )
+            {
+                if ( optional && GetLastError() == ERROR_FILE_NOT_FOUND ) continue;
+                return FALSE;
+            }
             found = FALSE;
             do
             {
                 if ( !( data.dwFileAttributes & ( FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT ) ) )
                 {
                     found = TRUE;
-                    break;
+                    if ( !optional ) break;
+                }
+                else if ( optional )
+                {
+                    FindClose( find );
+                    return FALSE;
                 }
             } while ( FindNextFileW( find, &data ) );
+            if ( optional && GetLastError() != ERROR_NO_MORE_FILES ) found = FALSE;
             FindClose( find );
             if ( !found ) return FALSE;
         }
@@ -513,6 +576,14 @@ static BOOL content_layout_coordinate( const WCHAR *root, xmlNodePtr node,
         nexus_dlc_diagnostic( NEXUS_DLC_STAGE_LAYOUT_SOURCE, S_OK, visited );
         return TRUE;
     }
+    visited = 0;
+    if ( content_layout_files( root, node, 0, &visited, CONTENT_LAYOUT_EXTRACTED ) && visited )
+    {
+        *coordinate = CONTENT_LAYOUT_EXTRACTED;
+        if ( groups ) *groups = visited;
+        nexus_dlc_diagnostic( NEXUS_DLC_STAGE_LAYOUT_DESTINATION, S_OK, visited );
+        return TRUE;
+    }
     nexus_dlc_diagnostic( NEXUS_DLC_STAGE_LAYOUT_NONE, HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ), declared );
     return FALSE;
 }
@@ -545,6 +616,7 @@ static BOOL content_load_layout( struct content_package *package )
                 content_layout_coordinate( package->path, root->children, &coordinate, &groups ) && groups;
         if ( doc ) xmlFreeDoc( doc );
         if ( !valid ) break;
+        package->extracted_layout = coordinate == CONTENT_LAYOUT_EXTRACTED;
     } while ( FindNextFileW( find, &data ) );
     FindClose( find );
     return valid;

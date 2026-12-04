@@ -47,7 +47,7 @@ test('installation selectors retain whole-layout validation and live file checks
     assert.match(monitor,/chunks_load\( monitor->identifier, TRUE, &snapshot, monitor->count, monitor->selectors \)/);
     assert.ok(chunks.indexOf('chunks_features( snapshot, root )')<chunks.indexOf('chunks_selected( &snapshot->chunks[i]'));
     assert.ok(chunks.indexOf('if ( !inspect_files ) continue;')>chunks.indexOf('!content_relative( relative, FALSE )'));
-    assert.match(chunks,/&snapshot->registration, TRUE/);
+    assert.match(chunks,/&snapshot->registration,\s*TRUE, extracted_layout/);
     assert.match(chunks,/inspect_files \? XPackageChunkAvailability::Ready : XPackageChunkAvailability::Unavailable/);
     assert.match(chunks,/CreateFileW\( file, GENERIC_READ/);
     assert.match(chunks,/GetFileSizeEx\( readable/);
@@ -63,7 +63,8 @@ test('content discovery prefers the deployed destination coordinate and validate
     const declared=content.indexOf('content_layout_declarations( node, 0, &declared )');
     const destination=content.indexOf('CONTENT_LAYOUT_DESTINATION ) && visited');
     const source=content.indexOf('CONTENT_LAYOUT_SOURCE ) && visited');
-    assert.ok(declared>0&&declared<destination&&destination<source);
+    const extracted=content.indexOf('CONTENT_LAYOUT_EXTRACTED ) && visited');
+    assert.ok(declared>0&&declared<destination&&destination<source&&source<extracted);
     assert.match(content,/content_package_relative/);
     assert.match(content,/content_layout_coordinate\( package->path, root->children, &coordinate, &groups \) && groups/);
     assert.ok(content.includes("if ( !*p || *p == '/' || *p == '\\\\' || strchr( p, ':' ) ) return FALSE;"));
