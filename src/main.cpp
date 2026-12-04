@@ -166,8 +166,13 @@ HRESULT WINAPI QueryApiImpl( REFCLSID clsid, REFIID iid, void **out )
         return GetErrorInterface()->QueryInterface( iid, out );
     if (IsEqualGUID(clsid, CLSID_XStoreImpl))
         return GetStoreInterface()->QueryInterface(iid,out);
-    if (IsEqualGUID(clsid, CLSID_XPackageImpl))
-        return GetPackageInterface()->QueryInterface(iid,out);
+    if ( IsEqualGUID( clsid, CLSID_XPackageImpl ) )
+    {
+        /* Older GDK clients use the package class GUID in both arguments.
+         * Accept that legacy request at the API boundary. */
+        const IID &requested = IsEqualGUID( iid, CLSID_XPackageImpl ) ? IID_IXPackageImpl : iid;
+        return GetPackageInterface()->QueryInterface( requested, out );
+    }
     if (IsEqualGUID(clsid, CLSID_XGameSaveImpl))
         return GetGameSaveInterface()->QueryInterface(iid,out);
     if (IsEqualGUID(clsid, CLSID_XUserImpl))

@@ -365,7 +365,7 @@ static DWORD WINAPI package_license_acquire_worker( void *arg )
     struct entitled_snapshot *snapshot = NULL;
     HRESULT hr = E_ABORT;
     if ( !InterlockedCompareExchange( &context->canceled, 0, 0 ) )
-        hr = entitled_fetch( context->request, &context->canceled, &snapshot );
+        hr = entitled_fetch_for_product( context->request, &context->canceled, &snapshot, context->store );
     if ( SUCCEEDED( hr ) && !package_license_context_valid( context ) ) hr = E_INVALIDARG;
     if ( SUCCEEDED( hr ) )
         hr = context->durable
