@@ -14,6 +14,7 @@ struct chunk_group
 {
     WCHAR pattern[MAX_PATH];
     UINT chunk;
+    BOOL optional_launch_xvd;
 };
 
 struct chunk_file
@@ -66,7 +67,7 @@ static BOOL chunks_identifier( const char *id )
 
 /* Resolve only the running package or content already admitted by the shared
  * related-content discovery rules. Never use an identifier as a filesystem path. */
-static HRESULT chunks_resolve( const char *id, WCHAR *out )
+static HRESULT chunks_resolve( const char *id, WCHAR *out, BOOL *extracted_layout = NULL )
 {
     struct content_package *package;
     struct content_snapshot *snapshot;
@@ -78,6 +79,7 @@ static HRESULT chunks_resolve( const char *id, WCHAR *out )
     UINT i, matches = 0;
     HRESULT hr = E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER;
 
+    if ( extracted_layout ) *extracted_layout = FALSE;
     if ( !chunks_identifier( id ) ) return E_INVALIDARG;
     if ( !( package = static_cast<std::remove_reference_t<decltype( package )>>( calloc( 1, sizeof( *package ) ) ) ) )
         return E_OUTOFMEMORY;
@@ -130,6 +132,7 @@ static HRESULT chunks_resolve( const char *id, WCHAR *out )
                  content_matches( snapshot, &snapshot->packages[i], XPackageEnumerationScope::ThisAndRelated ) )
             {
                 wcscpy( out, snapshot->packages[i].path );
+                if ( extracted_layout ) *extracted_layout = snapshot->packages[i].extracted_layout;
                 matches++;
             }
         if ( matches == 1 ) hr = S_OK;
@@ -229,7 +232,7 @@ static HRESULT chunks_record_file( struct chunk_snapshot *snapshot, UINT chunk, 
 }
 
 static HRESULT chunks_files( const WCHAR *root, xmlNodePtr chunk, struct chunk_snapshot *snapshot, UINT chunk_index,
-                             XPackageChunkAvailability *availability, BOOL inspect_files )
+                             XPackageChunkAvailability *availability, BOOL inspect_files, BOOL extracted_layout )
 {
     xmlNodePtr node;
     char location[MAX_PATH], include[MAX_PATH];
@@ -261,8 +264,24 @@ static HRESULT chunks_files( const WCHAR *root, xmlNodePtr chunk, struct chunk_s
             return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
         for ( p = wide; *p; p++ )
             if ( *p == '/' ) *p = '\\';
-        if ( !content_join( root, wide, directory ) ||
-             !MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS, include, -1, wide, MAX_PATH ) )
+        if ( !content_join( root, wide, directory ) )
+            return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+        BOOL optional = FALSE;
+        const char *file_pattern = include;
+        if ( inspect_files && extracted_layout )
+        {
+            char prefix[MAX_PATH];
+            const char *leaf;
+            if ( !content_include_parts( include, prefix, sizeof( prefix ), &leaf ) )
+                return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+            optional = content_optional_launch_xvd( node, prefix, leaf );
+            if ( content_flat_esm_group( node, prefix, leaf ) )
+            {
+                if ( !content_esm_directory( root, L"Data", directory ) ) return E_ACCESSDENIED;
+                file_pattern = leaf;
+            }
+        }
+        if ( !MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS, file_pattern, -1, wide, MAX_PATH ) )
             return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
         for ( p = wide; *p; p++ )
             if ( *p == '/' ) *p = '\\';
@@ -283,6 +302,7 @@ static HRESULT chunks_files( const WCHAR *root, xmlNodePtr chunk, struct chunk_s
         group = &snapshot->file_groups[snapshot->group_count++];
         wcscpy( group->pattern, pattern );
         group->chunk = chunk_index;
+        group->optional_launch_xvd = optional;
     }
     return S_OK;
 }
@@ -324,6 +344,7 @@ static HRESULT chunks_inspect_group( struct chunk_snapshot *snapshot, UINT index
     HRESULT hr = S_OK;
     if ( ( find = FindFirstFileW( group->pattern, &data ) ) == INVALID_HANDLE_VALUE )
     {
+        if ( group->optional_launch_xvd && GetLastError() == ERROR_FILE_NOT_FOUND ) return S_OK;
         *availability = XPackageChunkAvailability::Unavailable;
         return S_OK;
     }
@@ -332,6 +353,12 @@ static HRESULT chunks_inspect_group( struct chunk_snapshot *snapshot, UINT index
         if ( ++entries > 16384 )
         {
             hr = HRESULT_FROM_WIN32( ERROR_MORE_DATA );
+            break;
+        }
+        if ( group->optional_launch_xvd &&
+             ( data.dwFileAttributes & ( FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT ) ) )
+        {
+            *availability = XPackageChunkAvailability::Unavailable;
             break;
         }
         if ( data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ) continue;
@@ -369,6 +396,8 @@ static HRESULT chunks_inspect_group( struct chunk_snapshot *snapshot, UINT index
         }
         if ( FAILED( hr ) || ( snapshot->track_sizes && *availability != XPackageChunkAvailability::Ready ) ) break;
     } while ( FindNextFileW( find, &data ) );
+    if ( group->optional_launch_xvd && GetLastError() != ERROR_NO_MORE_FILES )
+        *availability = XPackageChunkAvailability::Unavailable;
     FindClose( find );
     if ( !found ) *availability = XPackageChunkAvailability::Unavailable;
     return hr;
@@ -500,11 +529,11 @@ static HRESULT chunks_load( const char *identifier, BOOL track_sizes, struct chu
     struct chunk_snapshot *snapshot;
     char candidate[33], id[64];
     UINT layouts = 0, i;
-    BOOL registration = FALSE, layout_valid = TRUE;
+    BOOL registration = FALSE, layout_valid = TRUE, extracted_layout;
     HRESULT hr;
     *out = NULL;
     if ( selector_count > CHUNKS_MAX || ( selector_count && !selectors ) ) return E_INVALIDARG;
-    if ( FAILED( hr = chunks_resolve( identifier, path ) ) ) return hr;
+    if ( FAILED( hr = chunks_resolve( identifier, path, &extracted_layout ) ) ) return hr;
     if ( !( snapshot =
                 static_cast<std::remove_reference_t<decltype( snapshot )>>( calloc( 1, sizeof( *snapshot ) ) ) ) )
         return E_OUTOFMEMORY;
@@ -565,11 +594,13 @@ static HRESULT chunks_load( const char *identifier, BOOL track_sizes, struct chu
      * before deciding which files the caller actually needs to inspect.
      * There is no persistent snapshot: every refresh rechecks selected files. */
     if ( registration_node &&
-         FAILED( hr = chunks_files( path, registration_node, snapshot, CHUNKS_MAX, &snapshot->registration, TRUE ) ) )
+         FAILED( hr = chunks_files( path, registration_node, snapshot, CHUNKS_MAX, &snapshot->registration,
+                                    TRUE, extracted_layout ) ) )
         goto done;
     for ( i = 0; i < snapshot->count; i++ )
         if ( FAILED( hr = chunks_files( path, chunk_nodes[i], snapshot, i, &snapshot->chunks[i].availability,
-                                        chunks_selected( &snapshot->chunks[i], selector_count, selectors ) ) ) )
+                                        chunks_selected( &snapshot->chunks[i], selector_count, selectors ),
+                                        extracted_layout ) ) )
             goto done;
     if ( FAILED( hr = chunks_inspect_files( snapshot ) ) ) goto done;
     *out = snapshot;

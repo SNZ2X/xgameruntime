@@ -202,7 +202,8 @@ static HRESULT package_mount_collect( const WCHAR *root, xmlNodePtr node, UINT d
             continue;
         if ( !strcmp( ( char * )node->name, "FileGroup" ) )
         {
-            char source[MAX_PATH], include[MAX_PATH];
+            char source[MAX_PATH], include[MAX_PATH], prefix[MAX_PATH];
+            const char *pattern;
             std::unique_ptr<xmlChar, xmlFreeFunc> destination( xmlGetProp( node, BAD_CAST "DestinationPath" ),
                                                                xmlFree );
             std::unique_ptr<xmlChar, xmlFreeFunc> exclude( xmlGetProp( node, BAD_CAST "Exclude" ), xmlFree );
@@ -216,7 +217,8 @@ static HRESULT package_mount_collect( const WCHAR *root, xmlNodePtr node, UINT d
                  !package_mount_exclude_parts( ( const char * )exclude.get(), exclude_parts ) )
                 return E_INVALIDARG;
             if ( !content_text( node, "Include", include, sizeof( include ) ) ||
-                 !content_relative( include, TRUE ) )
+                 !content_relative( include, TRUE ) ||
+                 !content_include_parts( include, prefix, sizeof( prefix ), &pattern ) )
                 return E_INVALIDARG;
             if ( destination )
             {
@@ -232,7 +234,7 @@ static HRESULT package_mount_collect( const WCHAR *root, xmlNodePtr node, UINT d
             }
             else
                 return E_INVALIDARG;
-            if ( coordinate == CONTENT_LAYOUT_DESTINATION )
+            if ( coordinate == CONTENT_LAYOUT_DESTINATION || coordinate == CONTENT_LAYOUT_EXTRACTED )
             {
                 /* An already deployed tree is projected onto its own destination
                  * paths; SourcePath is the build-machine coordinate then. */
@@ -241,15 +243,9 @@ static HRESULT package_mount_collect( const WCHAR *root, xmlNodePtr node, UINT d
             else if ( !content_text( node, "SourcePath", source, sizeof( source ) ) ||
                       !package_mount_relative( source, TRUE, source_relative ) )
                 return E_INVALIDARG;
-            char *last = strrchr( include, '\\' ), *slash = strrchr( include, '/' );
-            if ( !last || ( slash && slash > last ) )
-                last = slash;
-            const char *pattern = include;
-            if ( last )
+            if ( *prefix )
             {
-                *last = 0;
-                pattern = last + 1;
-                if ( !package_mount_relative( include, FALSE, include_directory ) )
+                if ( !package_mount_relative( prefix, FALSE, include_directory ) )
                     return E_INVALIDARG;
                 if ( !source_relative.empty() && !include_directory.empty() )
                     source_relative += L'\\';
@@ -257,22 +253,36 @@ static HRESULT package_mount_collect( const WCHAR *root, xmlNodePtr node, UINT d
             }
             WCHAR wide_pattern[MAX_PATH];
             if ( !*pattern || strchr( pattern, '%' ) ||
-                 !MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS, pattern, -1, wide_pattern, MAX_PATH ) ||
-                 !package_mount_directory( root, source_relative, directory ) )
+                 !MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS, pattern, -1, wide_pattern, MAX_PATH ) )
                 return E_INVALIDARG;
+            if ( coordinate == CONTENT_LAYOUT_EXTRACTED && content_flat_esm_group( node, prefix, pattern ) )
+            {
+                WCHAR resolved[MAX_PATH];
+                if ( !content_esm_directory( root, destination_relative.c_str(), resolved ) ) return E_INVALIDARG;
+                directory = resolved;
+            }
+            else if ( !package_mount_directory( root, source_relative, directory ) ) return E_INVALIDARG;
             std::wstring search = directory + L"\\" + wide_pattern;
             if ( search.size() >= MAX_PATH )
                 return E_INVALIDARG;
             WIN32_FIND_DATAW found;
             package_mount_find find;
+            const BOOL optional = coordinate == CONTENT_LAYOUT_EXTRACTED && content_optional_launch_xvd( node, prefix, pattern );
             find.value = FindFirstFileW( search.c_str(), &found );
             if ( find.value == INVALID_HANDLE_VALUE )
+            {
+                // No child nodes are permitted by the optional declaration.
+                if ( optional && GetLastError() == ERROR_FILE_NOT_FOUND ) continue;
                 return HRESULT_FROM_WIN32( GetLastError() );
+            }
             BOOL any = FALSE;
             do
             {
                 if ( found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY )
+                {
+                    if ( optional ) return E_ACCESSDENIED;
                     continue;
+                }
                 if ( found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT )
                     return E_ACCESSDENIED;
                 if ( !exclude_parts.empty() &&
