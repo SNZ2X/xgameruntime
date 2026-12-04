@@ -1024,7 +1024,30 @@
       "layout-enumerate-oversized-written",
       "layout-enumerate-oversized-rejected",
       "layout-config-oversized-written",
-      "layout-config-default-bound-rejected"
+      "layout-config-default-bound-rejected",
+      "deployed-dlc-data",
+      "deployed-dlc-discovery",
+      "deployed-dlc-flat-mount-projection",
+      "deployed-dlc-root",
+      "deployed-dlc-chunks-ready",
+      "deployed-dlc-remove-essential-master",
+      "deployed-dlc-missing-essential-master",
+      "deployed-dlc-remove-essential-archive",
+      "deployed-dlc-missing-essential-archive",
+      "deployed-dlc-nested-declared",
+      "deployed-dlc-no-flat-fallback-when-directory-exists",
+      "deployed-dlc-remove-empty-directory",
+      "deployed-dlc-required-xvd-outside-launch",
+      "deployed-dlc-present-xvd-not-omitted",
+      "deployed-dlc-present-xvd-counted",
+      "deployed-dlc-remove-container-file",
+      "deployed-dlc-wrong-container-type-created",
+      "deployed-dlc-present-container-must-be-file",
+      "deployed-dlc-remove-container-directory",
+      "deployed-dlc-source-directory",
+      "deployed-dlc-complete-declared-source-wins-over-flat",
+      "deployed-dlc-hide-destination",
+      "deployed-dlc-source-only-detects-and-keeps-legacy-chunk-status"
     ]
   }
 }
