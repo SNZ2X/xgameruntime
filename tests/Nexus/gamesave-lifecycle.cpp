@@ -470,11 +470,16 @@ class ConfiguredSaveTransport final : public SaveTransport
 {
     static constexpr char base[] = "https://titlestorage.xboxlive.com/connectedstorage/users/xuid(661)/scids/661-fixture";
 public:
+    volatile LONG attempted = 0;
     HRESULT Authorization( XUserHandle user, const char *audience, char **auth ) override
-    { return closedTransport.Authorization( user, audience, auth ); }
+    {
+        InterlockedIncrement( &attempted );
+        return closedTransport.Authorization( user, audience, auth );
+    }
     HRESULT SignedRequest( XUserHandle user, const char *method, const char *url, const char *auth, const char *headers,
                            const void *body, DWORD length, DWORD *status, BYTE **output, SIZE_T *size ) override
     {
+        InterlockedIncrement( &attempted );
         constexpr size_t len = sizeof( base ) - 1;
         if ( strncmp( url, base, len ) || ( url[len] && url[len] != '/' ) ) return E_ACCESSDENIED;
         char fixture[2048];
@@ -484,7 +489,10 @@ public:
     }
     HRESULT DirectRequest( const WCHAR *method, const WCHAR *url, const WCHAR *headers, const void *body, DWORD length,
                            DWORD *status, BYTE **output, SIZE_T *size ) override
-    { return closedTransport.DirectRequest( method, url, headers, body, length, status, output, size ); }
+    {
+        InterlockedIncrement( &attempted );
+        return closedTransport.DirectRequest( method, url, headers, body, length, status, output, size );
+    }
     void CloseUser( XUserHandle user ) override { user->Release(); }
 };
 
@@ -529,10 +537,53 @@ static void configured_initializer_uses_cloud()
     SetEnvironmentVariableA( "LOCALAPPDATA", length ? previous : NULL );
 }
 
+static void configured_initializer_stays_local()
+{
+    printf( "CASE configured XODUS_SAVE_SYNC=none stays local-only\n" );
+    CHECK( "lifecycle-nosync-configured-package", GetSavePackageFamilyName() != NULL );
+    if ( !SetEnvironmentVariableA( "LOCALAPPDATA", root ) ) ExitProcess( 2 );
+    ConfiguredSaveTransport transport;
+    auto user = new XUser();
+    user->ref = 1;
+    user->xuid = 661;
+    user->initDone = 1;
+    user->initResult = S_OK;
+    XGameSaveProviderHandle provider = NULL;
+    HRESULT hr = initialize_provider( user, "661-nosync", &provider, &transport );
+    CHECK( "lifecycle-nosync-initializes", hr == S_OK && provider );
+    if ( FAILED( hr ) || !provider ) ExitProcess( 2 );
+    CHECK( "lifecycle-nosync-local-only", !provider->cloud && !provider->managed_auto && !provider->upload_thread );
+    CHECK( "lifecycle-nosync-no-request-or-lock", !transport.attempted && !remote.calls && !provider->locked );
+    CHECK( "lifecycle-nosync-first-save-local", write_progress( provider, "local-only" ) == S_OK );
+    read_progress( provider, "local-only", TRUE );
+    close_provider( provider );
+
+    if ( !SetEnvironmentVariableA( "XODUS_SAVE_SYNC", "upload" ) ) ExitProcess( 2 );
+    XGameSaveProviderHandle again = NULL;
+    hr = initialize_provider( user, "661-nosync", &again, &transport );
+    CHECK( "lifecycle-nosync-reopen-initializes", hr == S_OK && again );
+    if ( FAILED( hr ) || !again ) ExitProcess( 2 );
+    CHECK( "lifecycle-nosync-reopen-local", !again->cloud && !again->upload_thread );
+    read_progress( again, "local-only", TRUE );
+    close_provider( again );
+    CHECK( "lifecycle-nosync-shutdown-no-upload", nexus::DrainGameSaveSessions() == S_OK &&
+                                                 !transport.attempted && !remote.calls && !remote.metadata_puts );
+    CHECK( "lifecycle-nosync-user-released", user->Release() == 0 );
+
+    DefaultSaveTransport real;
+    CHECK( "lifecycle-nosync-denies-save-authorization", real.Authorization( NULL, NULL, NULL ) == E_ACCESSDENIED );
+    CHECK( "lifecycle-nosync-denies-signed-save-request",
+           real.SignedRequest( NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL ) == E_ACCESSDENIED );
+    CHECK( "lifecycle-nosync-denies-bounded-save-request",
+           real.ReadAtomBounded( NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL ) == E_ACCESSDENIED );
+    CHECK( "lifecycle-nosync-denies-direct-save-request",
+           real.DirectRequest( NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL ) == E_ACCESSDENIED );
+}
+
 int main( int argc, char **argv )
 {
-    (void)argc;
-    (void)argv;
+    const bool local = argc == 2 && !strcmp( argv[1], "--local-only" );
+    if ( argc != 1 && !local ) return 2;
     setvbuf( stdout, NULL, _IONBF, 0 );
     InitializeLogging();
     INITIALIZE_OPTIONS options{};
@@ -543,15 +594,19 @@ int main( int argc, char **argv )
     GetTempPathA( sizeof( temp ), temp );
     snprintf( root, sizeof( root ), "%snexus-lifecycle-%lu-%I64u", temp, GetCurrentProcessId(), GetTickCount64() );
     create_directories( root );
-    SetEnvironmentVariableA( "XODUS_SAVE_SYNC", "auto" );
-    configured_initializer_uses_cloud();
-    coalesced_first_open();
-    identity_separation();
-    warm_baseline_guard();
-    authorization_refresh();
-    worker_survives_logical_close();
-    managed_delete_fences_concurrent_submit();
-    explicit_shutdown_and_bound();
+    if ( !SetEnvironmentVariableA( "XODUS_SAVE_SYNC", local ? "none" : "auto" ) ) return 2;
+    if ( local ) configured_initializer_stays_local();
+    else
+    {
+        configured_initializer_uses_cloud();
+        coalesced_first_open();
+        identity_separation();
+        warm_baseline_guard();
+        authorization_refresh();
+        worker_survives_logical_close();
+        managed_delete_fences_concurrent_submit();
+        explicit_shutdown_and_bound();
+    }
     printf( "CHECKS %u FAILURES %u\n", checks, failures );
     return failures ? 1 : 0;
 }

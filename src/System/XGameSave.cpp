@@ -145,28 +145,44 @@ struct XGameSaveProvider
 
 static SaveConflictChoice show_save_conflict( const WCHAR *details );
 
+/* A launch opting out stays local for the lifetime of the save implementation.
+ * Both save providers agree even if the environment changes between opens. */
+static bool save_sync_disabled()
+{
+    static const bool disabled = [] {
+        char value[5];
+        return GetEnvironmentVariableA( "XODUS_SAVE_SYNC", value, sizeof( value ) ) == 4 &&
+               !_stricmp( value, "none" );
+    }();
+    return disabled;
+}
+
 class DefaultSaveTransport final : public SaveTransport
 {
 public:
     HRESULT Authorization( XUserHandle user, const char *audience, char **authorization ) override
     {
+        if ( save_sync_disabled() ) return E_ACCESSDENIED;
         return xuser_device_authorization( user, audience, authorization );
     }
     HRESULT SignedRequest( XUserHandle user, const char *method, const char *url, const char *authorization,
                            const char *headers, const void *body, DWORD bodySize, DWORD *status, BYTE **output,
                            SIZE_T *size ) override
     {
+        if ( save_sync_disabled() ) return E_ACCESSDENIED;
         return xuser_signed_request( user, method, url, authorization, headers, body, bodySize, status, output, size );
     }
     bool SupportsBoundedAtomRead() const override { return true; }
     HRESULT ReadAtomBounded( XUserHandle user, const char *url, const char *authorization, const char *headers,
                              SIZE_T limit, SRWLOCK *signatureLock, DWORD *status, BYTE **output, SIZE_T *size ) override
     {
+        if ( save_sync_disabled() ) return E_ACCESSDENIED;
         return xuser_signed_get_bounded( user, url, authorization, headers, limit, signatureLock, status, output, size );
     }
     HRESULT DirectRequest( const WCHAR *method, const WCHAR *url, const WCHAR *headers, const void *body,
                            DWORD bodySize, DWORD *status, BYTE **output, SIZE_T *size ) override
     {
+        if ( save_sync_disabled() ) return E_ACCESSDENIED;
         return http_request_raw( method, url, headers, body, bodySize, status, output, size );
     }
     void CloseUser( XUserHandle user ) override
@@ -1775,7 +1791,8 @@ enum sync_mode
 static enum sync_mode sync_mode( void )
 {
     char value[32];
-    if ( !GetEnvironmentVariableA( "XODUS_SAVE_SYNC", value, sizeof( value ) ) ) return SYNC_AUTO;
+    DWORD length = GetEnvironmentVariableA( "XODUS_SAVE_SYNC", value, sizeof( value ) );
+    if ( !length || length >= sizeof( value ) ) return SYNC_AUTO;
     if ( !_stricmp( value, "download" ) ) return SYNC_DOWNLOAD;
     if ( !_stricmp( value, "upload" ) ) return SYNC_UPLOAD;
     return SYNC_AUTO;
@@ -2246,7 +2263,8 @@ static HRESULT initialize_provider( XUserHandle user, const char *configurationI
     BOOL created = FALSE, reentrant = FALSE;
     HRESULT hr;
     if ( !user || !configurationId || !out ) return E_INVALIDARG;
-    const BOOL cloud = GetSavePackageFamilyName() != NULL;
+    const bool disabled = save_sync_disabled();
+    const BOOL cloud = !disabled && GetSavePackageFamilyName() != NULL;
     const BOOL managed = cloud && sync_mode() == SYNC_AUTO;
     if ( FAILED( hr = ( x_user_impl )->XUserDuplicateHandle( user, &duplicated ) ) ) return hr;
     candidate = save_provider_alloc( duplicated, xuser_get_xuid( user ), configurationId, NULL, transport );
@@ -2257,6 +2275,12 @@ static HRESULT initialize_provider( XUserHandle user, const char *configurationI
     }
 
     candidate->cloud = cloud;
+    if ( disabled )
+    {
+        SaveStatus( "xodus-savesync: cloud disabled by XODUS_SAVE_SYNC=none; local storage only\n" );
+        *out = candidate;
+        return S_OK;
+    }
     if ( !managed )
     {
         /* Explicit force/download and unconfigured local-only providers keep
