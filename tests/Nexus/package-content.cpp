@@ -347,6 +347,19 @@ static void actual_runtime( const char *child, BOOL knownGame = TRUE )
         ( package )->Release();
         return;
     }
+    IXPackageImpl *legacy = nullptr;
+    CHECK( "runtime-query-package-class-as-iid", query( CLSID_XPackageImpl, CLSID_XPackageImpl,
+           reinterpret_cast<void **>( &legacy ) ) == S_OK && legacy == package );
+    if ( legacy ) legacy->Release();
+    IUnknown *unknown = nullptr;
+    CHECK( "runtime-query-package-iunknown", query( CLSID_XPackageImpl, IID_IUnknown,
+           reinterpret_cast<void **>( &unknown ) ) == S_OK && unknown );
+    if ( unknown ) unknown->Release();
+    void *unrelated = package;
+    CHECK( "runtime-query-package-unrelated-iid-rejected", query( CLSID_XPackageImpl, IID_IXStoreImpl,
+           &unrelated ) == E_NOINTERFACE && !unrelated );
+    CHECK( "runtime-query-package-legacy-null-output-rejected", query( CLSID_XPackageImpl, CLSID_XPackageImpl,
+           nullptr ) == E_POINTER );
     chunk_order( package, "00000001111122223333444444444444", S_OK );
     {
         WCHAR root[MAX_PATH], file[MAX_PATH];
