@@ -155,13 +155,14 @@
       "retained-user-released"
     ],
     "originalNativeChecks": 21,
-    "requiredNativeChecks": 25,
+    "requiredNativeChecks": 26,
     "scope": "original ABI assertions, actual C++ user handle, actual DLL and offline helper child",
     "addedChecks": [
       "actual-cpp-user",
       "no-network",
       "canonical-user-namespace",
-      "canonical-scid-encoding"
+      "canonical-scid-encoding",
+      "configured-save-package"
     ]
   }
 }

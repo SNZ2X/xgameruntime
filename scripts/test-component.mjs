@@ -5,7 +5,9 @@ import crypto from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 
 const buildArg = process.argv[2];
-if (!buildArg || process.argv.length !== 3) throw Error('Usage: test-component.mjs BUILD_DIRECTORY');
+const cloudLoader = process.argv[3] === '--cloud-save-loader';
+if (!buildArg || process.argv.length !== (cloudLoader ? 4 : 3))
+    throw Error('Usage: test-component.mjs BUILD_DIRECTORY [--cloud-save-loader]');
 const build = fs.realpathSync(buildArg), bin = path.join(build, 'bin');
 const probes = [
     ['nexus_token-endpoint', 36],
@@ -19,12 +21,14 @@ const probes = [
     ['nexus_package-identity', 15], ['nexus_package-legacy', 175], ['nexus_package-chunks', 312],
     ['nexus_package-content',423], ['nexus_package-installed',110], ['nexus_package-monitors', 362], ['nexus_package-progress-bytes', 115],
     ['nexus_package-selection', 750],
-    ['nexus_gamesave-sync', 4073], ['nexus_gamesave-conflict-ui', 51], ['nexus_gamesave-transfer', 263], ['nexus_gamesave-commit', 183], ['nexus_gamesave-atomic', 598], ['nexus_gamesave-index', 1316], ['nexus_gamesave-fencing', 251], ['nexus_gamesave-lifecycle', 179], ['nexus_gamesave-files', 25],
+    ['nexus_gamesave-sync', 4073], ['nexus_gamesave-conflict-ui', 51], ['nexus_gamesave-transfer', 263], ['nexus_gamesave-commit', 183], ['nexus_gamesave-atomic', 598], ['nexus_gamesave-index', 1316], ['nexus_gamesave-fencing', 251], ['nexus_gamesave-lifecycle', 179], ['nexus_gamesave-files', 26],
     ['nexus_gamesave-file-paths', 55], ['nexus_gamesave-parallel', 70],
     ['nexus_game-invitations', 56, ['--component']],
     ['nexus_connectivity-events', 359],
 ];
 const binaries = ['xgameruntime.dll', 'test_xgameruntime.exe', 'test_nexus_configuration.exe', 'test_nexus_timer.exe', 'test_nexus_save.exe', 'test_nexus_user.exe', 'test_nexus_async_identity.exe', 'nexus_user-privilege.exe', 'nexus_auth-metadata.exe', 'nexus_store-entitlements.exe', 'nexus_runtime-init.exe', ...probes.map(([name]) => name + '.exe')];
+const shadowFixture = 'nexus_gamesave-sdk-shadow.dll';
+if (cloudLoader) binaries.push(shadowFixture);
 const hash = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const snapshot = () => Object.fromEntries(binaries.map(name => [name, hash(path.join(bin, name))]));
 const before = snapshot(); // Refuse incomplete or tests-disabled builds before creating a prefix.
@@ -136,7 +140,38 @@ try {
             const empty=execute('metadata-volatile-after-restart','wine',[path.join(bin,name+'.exe'),'--empty-only']);
             if(!/CHECKS 1 FAILURES 0/.test(empty))throw Error('Identity persisted across server restart');
         }
-        if(name==='nexus_gamesave-files') execute('save-child-drain','wineserver',['-w']);
+        if(name==='nexus_gamesave-files') {
+            if (!output.includes('nexus-files: provider-ready cloud=0') || output.includes('nexus-files: phase=account'))
+                throw Error('File save opt-out entered cloud initialization');
+            execute('save-child-drain','wineserver',['-w']);
+        }
+    }
+    const localSaves = execute('gamesave-local-only', 'wine', [path.join(bin, 'nexus_gamesave-lifecycle.exe'), '--local-only']);
+    const localChecks = localSaves.match(/CHECKS (\d+) FAILURES 0/);
+    if (!localChecks || Number(localChecks[1]) < 20 || !localSaves.includes('cloud disabled by XODUS_SAVE_SYNC=none'))
+        throw Error('Explicit local-only legacy save regression failed');
+    proof.results.push({name:'gamesave-local-only',checks:Number(localChecks[1]),failures:0});
+
+    if (cloudLoader) {
+        const shadowDir = path.join(root, 'shadow');
+        fs.mkdirSync(shadowDir);
+        const exe = path.join(shadowDir, 'nexus_gamesave-files.exe');
+        for (const name of ['nexus_gamesave-files.exe', 'MicrosoftGame.config'])
+            fs.copyFileSync(path.join(bin, name), path.join(shadowDir, name), fs.constants.COPYFILE_EXCL);
+        fs.copyFileSync(path.join(bin, shadowFixture), path.join(shadowDir, 'xgameruntime.dll'), fs.constants.COPYFILE_EXCL);
+        // The native control must win normally, but never when the runtime is
+        // opted out. Use an actual stale-candidate selection, not path text.
+        const options = mode => ({env:{XODUS_SAVE_SYNC:mode,
+            WINEDLLOVERRIDES:'winemenubuilder.exe=d;mscoree,mshtml=d;' + ['xgameruntime','n'].join('=')}});
+        const control = execute('gamesave-loader-native-control','wine',[exe,'--expect-native-shadow'],60000,[0],options('auto'));
+        if (!control.includes('NATIVE SAVE SDK SHADOW LOADED')) throw Error('Native save DLL shadow did not load in control');
+        const locked = execute('gamesave-loader-opt-out','wine',[exe,'--loader-opt-out'],60000,[0],options('none'));
+        const checks=locked.match(/CHECKS (\d+) FAILURES 0/);
+        if (!checks || Number(checks[1]) < 26 || !locked.includes('nexus-files: provider-ready cloud=0') ||
+            locked.includes('nexus-files: phase=account') || !locked.includes('nexus-files: cloud disabled by XODUS_SAVE_SYNC=none'))
+            throw Error('Cloud opt-out did not load the packaged save DLL');
+        proof.results.push({name:'gamesave-loader-opt-out',checks:Number(checks[1])+1,failures:0});
+        execute('gamesave-loader-drain','wineserver',['-w']);
     }
     // Keep the original fixture byte-identical. Repeated close/unload caught
     // a native timer executing code from an already unloaded runtime DLL.

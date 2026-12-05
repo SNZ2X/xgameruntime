@@ -9,6 +9,7 @@
 #include "xasyncprovider.h"
 #include "xuser.h"
 #include "xgamesave.h"
+#include "xgameruntimeinit.h"
 #include "../../src/System/User/XUser.h"
 #include <new>
 class OfflineTransport final : public UserTransport
@@ -58,12 +59,36 @@ static LONG WINAPI exception( EXCEPTION_POINTERS *e )
     ExitProcess( 77 );
     return EXCEPTION_CONTINUE_SEARCH;
 }
-int main( void )
+int main( int argc, char **argv )
 {
+    if ( argc == 2 && !strcmp( argv[1], "--expect-native-shadow" ) )
+    {
+        HMODULE shadow = LoadLibraryA( "xgameruntime.dll" );
+        if ( !shadow || !GetProcAddress( shadow, "NexusSaveSdkShadowFixture" ) ||
+             GetProcAddress( shadow, "QueryApiImpl" ) ) return 1;
+        puts( "NATIVE SAVE SDK SHADOW LOADED" );
+        return 0;
+    }
+    const bool loader_test = argc == 2 && !strcmp( argv[1], "--loader-opt-out" );
+    if ( argc != 1 && !loader_test ) return 2;
     InitializeLogging();
     AddVectoredExceptionHandler( 1, exception );
-    SetEnvironmentVariableA( "XODUS_SAVE_SYNC", "none" );
+    if ( loader_test )
+    {
+        char mode[5];
+        if ( GetEnvironmentVariableA( "XODUS_SAVE_SYNC", mode, sizeof( mode ) ) != 4 || strcmp( mode, "none" ) )
+            return 2;
+    }
+    else if ( !SetEnvironmentVariableA( "XODUS_SAVE_SYNC", "none" ) ) return 2;
     HMODULE dll = LoadLibraryA( "xgameruntime.dll" );
+    using Initialize = HRESULT( WINAPI * )( ULONG, ULONG, char, const INITIALIZE_OPTIONS * );
+    Initialize initialize = dll ? reinterpret_cast<Initialize>( GetProcAddress( dll, "InitializeApiImplEx2" ) ) : nullptr;
+    INITIALIZE_OPTIONS options{};
+    options.isInlineConfig = TRUE;
+    options.gameConfig = "<Game><Identity Name='Nexus.SaveFilesFixture' Publisher='CN=Fixture'/></Game>";
+    const bool configured = initialize && SUCCEEDED( initialize( 0, 0, 0, &options ) );
+    CHECK( "configured-save-package", configured );
+    if ( !configured ) return 1;
     using Query = HRESULT( WINAPI * )( REFCLSID, REFIID, void ** );
     Query query = dll ? reinterpret_cast<Query>( GetProcAddress( dll, "QueryApiImpl" ) ) : nullptr;
     IXThreadingImpl *threads = NULL;
@@ -80,7 +105,7 @@ int main( void )
     user->xuid = 42;
     user->initDone = 1;
     user->initResult = S_OK;
-    const char *scid = "00000000-0000-0000-0000-000000000042";
+    const char *scid = loader_test ? "00000000-0000-0000-0000-000000000043" : "00000000-0000-0000-0000-000000000042";
     XTaskQueueHandle queue = NULL;
     XAsyncBlock block = { 0 };
     CHECK( "queue", SUCCEEDED( ( threads )->XTaskQueueCreate( XTaskQueueDispatchMode::Manual,

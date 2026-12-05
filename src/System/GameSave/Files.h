@@ -678,7 +678,7 @@ static HRESULT files_start_session( UINT64 xuid, const char *scid, struct files_
     BOOL attributes_initialized = FALSE;
     WCHAR command[32768], system[260], modulePath[32768];
     HMODULE module = nullptr;
-    char mode[16];
+    const bool disabled = save_sync_disabled();
     HRESULT hr = E_OUTOFMEMORY;
     AcquireSRWLockExclusive( &files_sessions_lock );
     for ( session = files_sessions; session; session = session->next )
@@ -717,9 +717,9 @@ static HRESULT files_start_session( UINT64 xuid, const char *scid, struct files_
     strcpy( session->ipc->scid, scid );
     session->ipc->title = GetSaveTitleId();
     session->ipc->trust = GetSaveFullTrust();
-    session->ipc->offline =
-        !GetSavePackageFamilyName() ||
-        ( GetEnvironmentVariableA( "XODUS_SAVE_SYNC", mode, sizeof( mode ) ) && !_stricmp( mode, "none" ) );
+    session->ipc->offline = disabled || !GetSavePackageFamilyName();
+    if ( disabled )
+        SaveStatus( "nexus-files: cloud disabled by XODUS_SAVE_SYNC=none; local storage only\n" );
     if ( ( GetSavePackageFamilyName() && strlen( GetSavePackageFamilyName() ) >= sizeof( session->ipc->pfn ) ) ||
          ( GetSaveMsaAppId() && strlen( GetSaveMsaAppId() ) >= sizeof( session->ipc->msa ) ) )
     {
