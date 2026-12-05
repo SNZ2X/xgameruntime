@@ -81,7 +81,8 @@ static DWORD WINAPI can_acquire_worker( void *arg )
     HRESULT hr = E_ABORT;
     if ( !InterlockedCompareExchange( &context->canceled, 0, 0 ) )
         hr = context->fetch ? context->fetch( context->request, &context->canceled, &snapshot )
-                            : entitled_fetch( context->request, &context->canceled, &snapshot );
+                            : entitled_fetch_for_product( context->request, &context->canceled, &snapshot,
+                                                          context->store_id );
     if ( SUCCEEDED( hr ) )
     {
         UINT64 xuid, serial;

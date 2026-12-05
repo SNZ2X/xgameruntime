@@ -37,6 +37,7 @@ static char certificate_id[41];
 static std::string certificate_document, certificate_nonce;
 static std::vector<std::string> certificate_nonces;
 static unsigned certificate_requests, certificate_verifications, certificate_signatures, certificate_batches;
+static int certificate_variant;
 static bool certificate_expired, certificate_stop_after_reply, certificate_advance_clock;
 static LONG *certificate_cancel_target;
 static char *token( HCRYPTPROV provider, const char *cert_id, int variant, const char *nonce = "synthetic-nonce" );
@@ -72,7 +73,7 @@ HRESULT xodus_store_license_xml( const char *request, SIZE_T size, char **out )
     if ( certificate_mode )
     {
         ++certificate_batches;
-        *out = token( certificate_provider, certificate_id, 0, certificate_nonce.c_str() );
+        *out = token( certificate_provider, certificate_id, certificate_variant, certificate_nonce.c_str() );
         if ( *out && certificate_tamper )
         {
             char *signature = strrchr( *out, '.' ) + 1;
@@ -365,6 +366,20 @@ static char *token( HCRYPTPROV provider, const char *cert_id, int variant, const
         rows.insert( rows.size() - 2,
             ",{\"productId\":\"B00000000002\",\"skuId\":\"0010\",\"endDate\":\"9999-12-31T23:59:59Z\"},"
             "{\"productId\":\"B00000000001\",\"skuId\":\"0020\",\"endDate\":\"9999-12-31T23:59:59Z\"}" );
+    if ( variant >= 6 && variant <= 8 )
+    {
+        const time_t other_end = now + 30, selected_end = now + 180;
+        char other[32], selected[32], additional[512];
+        if ( !strftime( other, sizeof( other ), "%Y-%m-%dT%H:%M:%SZ", gmtime( &other_end ) ) ||
+             !strftime( selected, sizeof( selected ), "%Y-%m-%dT%H:%M:%SZ", gmtime( &selected_end ) ) ) return nullptr;
+        rows.insert( rows.find( "{\"productId\"" ),
+            "{\"productId\":\"B00000000001\",\"skuId\":\"0030\",\"endDate\":\"9999-12-31T23:59:59Z\"}," );
+        snprintf( additional, sizeof( additional ),
+                  ",{\"productId\":\"B00000000002\",\"skuId\":\"0010\",\"endDate\":\"%s\"},"
+                  "{\"productId\":\"B00000000001\",\"skuId\":\"0010\",\"endDate\":\"%s\"}",
+                  variant == 7 ? "invalid" : other, selected );
+        rows.insert( rows.size() - 2, additional );
+    }
     if ( associated_owned_product[0] )
     {
         char row[160];
@@ -377,7 +392,7 @@ static char *token( HCRYPTPROV provider, const char *cert_id, int variant, const
     snprintf( payload, sizeof( payload ),
               "{\"iss\":\"LicensingFD\",\"aud\":\"%s\",\"nbf\":%llu,\"exp\":%llu,\"LicenseTokenClaim\":\"%s\"}",
               variant == 2 ? "wrong" : "SDK/ISV", ( unsigned long long )( variant == 4 ? now + 300 : now - 10 ),
-              ( unsigned long long )( variant == 3 ? now - 1 : now + 600 ), c );
+              ( unsigned long long )( variant == 3 ? now - 1 : now + ( variant == 8 ? 90 : 600 ) ), c );
     h = encode( ( BYTE * )header, strlen( header ), TRUE );
     p = encode( ( BYTE * )payload, strlen( payload ), TRUE );
     if ( !h || !p ||
@@ -443,6 +458,59 @@ static HRESULT certificate_cached_load( receipt_certificate_cache *cache, const 
     CHECK( "certificate-cache-claim-follows-verification", SUCCEEDED( hr ) ? claim != nullptr : claim == nullptr );
     if ( claim ) claim->Release(); free( jwt ); return hr;
 }
+static void test_targeted_certificate_operation()
+{
+    const auto request = certificate_request( 2 );
+    const auto valid = metadata_body;
+    const char *target = "B00000000001";
+    LONG canceled = 0;
+    entitled_snapshot *snapshot = nullptr;
+    certificate_variant = 6;
+    metadata_ticks = 0;
+    public_sends = 0;
+    CHECK( "targeted-receipt-skips-unlisted-before-owned",
+           entitled_fetch_for_product( request.c_str(), &canceled, &snapshot, target ) == S_OK && snapshot );
+    CHECK( "targeted-only-catalog-product", public_sends == 2 && wcsstr( public_path, L"bigIds=B00000000001&" ) );
+    if ( snapshot )
+    {
+        XStoreCanAcquireLicenseResult preview{};
+        UINT64 until = 0, now = time( nullptr );
+        CHECK( "targeted-only-exact-owned-sku", snapshot->count == 1 && snapshot->products[0].skusCount == 1 &&
+               !strcmp( snapshot->products[0].storeId, target ) && !strcmp( snapshot->products[0].skus[0].skuId, "0010" ) );
+        CHECK( "targeted-selected-signed-expiry", can_acquire_from_snapshot( snapshot, target, &preview, &until ) == S_OK &&
+               until > now + 90 && until <= now + 180 && until > snapshot->valid_until && until < snapshot->proof_until );
+        entitled_snapshot_release( snapshot ); snapshot = nullptr;
+    }
+    certificate_variant = 8;
+    CHECK( "targeted-short-jwt-fetch", entitled_fetch_for_product( request.c_str(), &canceled, &snapshot, target ) == S_OK && snapshot );
+    if ( snapshot )
+    {
+        XStoreCanAcquireLicenseResult preview{};
+        UINT64 until = 0, now = time( nullptr );
+        CHECK( "targeted-preview-clamped-to-jwt", can_acquire_from_snapshot( snapshot, target, &preview, &until ) == S_OK &&
+               until == snapshot->proof_until && until > snapshot->valid_until && until <= now + 90 );
+        entitled_snapshot_release( snapshot ); snapshot = nullptr;
+    }
+    certificate_variant = 7; public_sends = 0;
+    CHECK( "targeted-validates-unrelated-signed-row", FAILED( entitled_fetch_for_product( request.c_str(), &canceled, &snapshot, target ) ) &&
+           !snapshot && public_sends == 1 ); /* The certificate, not product metadata. */
+    certificate_variant = 6;
+    metadata_body.replace( metadata_body.find( "0010" ), 4, "0040" );
+    CHECK( "targeted-only-missing-skus-produce-no-product",
+           entitled_fetch_for_product( request.c_str(), &canceled, &snapshot, target ) == S_OK && snapshot && !snapshot->count );
+    if ( snapshot ) { entitled_snapshot_release( snapshot ); snapshot = nullptr; }
+    metadata_body.replace( metadata_body.find( "0040" ), 4, "BAD!" );
+    CHECK( "targeted-malformed-list-does-not-become-absence", FAILED( entitled_fetch_for_product( request.c_str(), &canceled, &snapshot, target ) ) && !snapshot );
+    metadata_body = valid;
+    metadata_body.replace( metadata_body.find( "false" ), 5, "null" );
+    CHECK( "targeted-exact-unknown-trial-is-error", FAILED( entitled_fetch_for_product( request.c_str(), &canceled, &snapshot, target ) ) && !snapshot );
+    metadata_body = valid;
+    const auto before = certificate_batches;
+    CHECK( "targeted-out-of-request-rejected-before-receipt", FAILED( entitled_fetch_for_product( request.c_str(), &canceled,
+           &snapshot, "B00000000003" ) ) && !snapshot && before == certificate_batches );
+    certificate_variant = 0;
+}
+
 static void test_certificate_operation( HCRYPTPROV provider, const char *id, PCCERT_CONTEXT cert )
 {
     certificate_provider = provider; strcpy( certificate_id, id );
@@ -465,6 +533,7 @@ static void test_certificate_operation( HCRYPTPROV provider, const char *id, PCC
     certificate_advance_clock = true;
     CHECK( "certificate-operation-deadline-before-next-hit", certificate_operation( 65 ) == HRESULT_FROM_WIN32( ERROR_TIMEOUT ) && certificate_batches == 1 && certificate_requests == 1 && certificate_verifications == 1 );
     certificate_advance_clock = false; metadata_ticks = 0;
+    test_targeted_certificate_operation();
 
     receipt_certificate_cache cache{}; certificate_requests = certificate_verifications = certificate_signatures = 0;
     CHECK( "certificate-cache-first-success", certificate_cached_load( &cache ) == S_OK && cache.der && certificate_requests == 1 );
