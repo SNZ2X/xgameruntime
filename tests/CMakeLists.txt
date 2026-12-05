@@ -191,6 +191,8 @@ target_link_libraries(nexus_gamesave-files PRIVATE xgameruntime-impl)
 target_compile_features(nexus_gamesave-files PRIVATE cxx_std_23)
 target_link_options(nexus_gamesave-files PRIVATE -static -static-libgcc -static-libstdc++)
 set_target_properties(nexus_gamesave-files PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+add_library(nexus_gamesave-sdk-shadow SHARED Nexus/gamesave-sdk-shadow.c)
+set_target_properties(nexus_gamesave-sdk-shadow PROPERTIES PREFIX "" RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 if(NEXUS_MIGRATION_PROBES)
     foreach(probe package-identity package-legacy package-chunks package-monitors package-progress-bytes package-selection)

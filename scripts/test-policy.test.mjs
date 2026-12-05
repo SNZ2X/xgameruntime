@@ -215,7 +215,9 @@ test('file saves retain all ABI assertions and load their actual C++ helper DLL'
     const source=read('tests/Nexus/gamesave-files.cpp');
     const checks=[...source.matchAll(/\bCHECK\(\s*"([^"\n]+)"/g)].map(m=>m[1]);
     assert.deepEqual(checks.filter(x=>!lock.addedChecks.includes(x)),lock.originalChecks);
-    assert.equal(lock.originalNativeChecks,21); assert.equal(lock.requiredNativeChecks,25);
+    assert.deepEqual(checks.filter(x=>lock.addedChecks.includes(x)).sort(),[...lock.addedChecks].sort());
+    assert.equal(lock.originalNativeChecks,21); assert.equal(lock.requiredNativeChecks,26);
+    assert.match(source,/GetProcAddress\( dll, "InitializeApiImplEx2" \)/);
     assert.match(source,/System\/User\/XUser\.h/);
     assert.doesNotMatch(source,/IUserVtbl|struct test_user|userprovider\.h/);
     assert.match(read('src/System/GameSave/Files.h'),/GetModuleFileNameW\( module, modulePath/);
