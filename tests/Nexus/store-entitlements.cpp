@@ -23,8 +23,15 @@ static HANDLE bridge_started, bridge_gate;
 static LONG bridge_active;
 static DWORD bridge_timeout = 1500;
 static HRESULT( WINAPI *runtime_query )( REFCLSID, REFIID, void ** );
+static IXPackageImpl *fixture_package_impl;
 static HRESULT WINAPI FixtureQueryApiImpl( REFCLSID clsid, REFIID iid, void **out )
 {
+    if ( fixture_package_impl && IsEqualGUID( clsid, CLSID_XPackageImpl ) && IsEqualGUID( iid, IID_IXPackageImpl ) )
+    {
+        *out = fixture_package_impl;
+        fixture_package_impl->AddRef();
+        return S_OK;
+    }
     return runtime_query( clsid, iid, out );
 }
 UINT64 xuser_get_xuid( XUserHandle user )
@@ -3485,6 +3492,7 @@ static void test_collection_metadata()
     }
 }
 
+static void test_base_package_license();
 int main( int argc, char **argv )
 {
     if ( argc == 2 && !strcmp( argv[1], "--current-game-lifetime-only" ) )
@@ -3714,6 +3722,7 @@ int main( int argc, char **argv )
     test_async( test_metadata() );
     test_gameaddon_kind();
     test_package_licenses();
+    test_base_package_license();
     test_package_result_context();
     test_durable_acquisition();
     test_addon_licenses();
@@ -3726,4 +3735,218 @@ int main( int argc, char **argv )
     if ( SUCCEEDED( hr ) ) RoUninitialize();
     printf( "CHECKS %u FAILURES %u\n", checks, failures );
     return failures ? 1 : 0;
+}
+
+class FixtureCurrentPackage final : public IXPackageImpl
+{
+public:
+    const char *id = nullptr;
+    HRESULT STDMETHODCALLTYPE QueryInterface( REFIID, void ** ) override { return E_NOINTERFACE; }
+    ULONG STDMETHODCALLTYPE AddRef() override { return 2; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    HRESULT STDMETHODCALLTYPE XPackageGetCurrentProcessPackageIdentifier( SIZE_T size, char *out ) override
+    {
+        if ( !id ) return E_FAIL;
+        if ( !out || size < strlen( id ) + 1 ) return E_NOT_SUFFICIENT_BUFFER;
+        strcpy( out, id );
+        return S_OK;
+    }
+    BOOLEAN STDMETHODCALLTYPE XPackageIsPackagedProcess() override { return TRUE; }
+    HRESULT STDMETHODCALLTYPE XPackageCreateInstallationMonitor( const char *, UINT32, XPackageChunkSelector *, UINT32,
+                                                                 XTaskQueueHandle,
+                                                                 XPackageInstallationMonitorHandle * ) override { return E_NOTIMPL; }
+    void STDMETHODCALLTYPE XPackageCloseInstallationMonitorHandle( XPackageInstallationMonitorHandle ) override {}
+    void STDMETHODCALLTYPE XPackageGetInstallationProgress( XPackageInstallationMonitorHandle,
+                                                            XPackageInstallationProgress * ) override {}
+    BOOLEAN STDMETHODCALLTYPE XPackageUpdateInstallationMonitor( XPackageInstallationMonitorHandle ) override { return FALSE; }
+    HRESULT STDMETHODCALLTYPE XPackageRegisterInstallationProgressChanged( XPackageInstallationMonitorHandle, void *,
+                                                                           XPackageInstallationProgressCallback *,
+                                                                           XTaskQueueRegistrationToken * ) override { return E_NOTIMPL; }
+    BOOLEAN STDMETHODCALLTYPE XPackageUnregisterInstallationProgressChanged( XPackageInstallationMonitorHandle,
+                                                                             XTaskQueueRegistrationToken, BOOLEAN ) override { return FALSE; }
+    HRESULT STDMETHODCALLTYPE XPackageGetUserLocale( SIZE_T, char * ) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE XPackageFindChunkAvailability( const char *, UINT32, XPackageChunkSelector *,
+                                                             XPackageChunkAvailability * ) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE XPackageEnumerateChunkAvailability( const char *, XPackageChunkSelectorType, void *,
+                                                                  XPackageChunkAvailabilityCallback * ) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE XPackageChangeChunkInstallOrder( const char *, UINT32, XPackageChunkSelector * ) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE XPackageInstallChunks( const char *, UINT32, XPackageChunkSelector *, UINT32, BOOLEAN,
+                                                     XTaskQueueHandle, XPackageInstallationMonitorHandle * ) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE XPackageInstallChunksAsync( const char *, UINT32, XPackageChunkSelector *, UINT32,
+                                                          BOOLEAN, XAsyncBlock * ) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE XPackageInstallChunksResult( XAsyncBlock *,
+                                                           XPackageInstallationMonitorHandle * ) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE XPackageEstimateDownloadSize( const char *, UINT32, XPackageChunkSelector *, UINT64 *,
+                                                            BOOLEAN * ) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE XPackageUninstallChunks( const char *, UINT32, XPackageChunkSelector * ) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE XPackageEnumeratePackagesLegacy( XPackageKind, XPackageEnumerationScope, void *,
+                                                               XPackageEnumerationCallback * ) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE XPackageRegisterPackageInstalledLegacy( XTaskQueueHandle, void *,
+                                                                      XPackageInstalledCallback *,
+                                                                      XTaskQueueRegistrationToken * ) override { return E_NOTIMPL; }
+    BOOLEAN STDMETHODCALLTYPE XPackageUnregisterPackageInstalled( XTaskQueueRegistrationToken, BOOLEAN ) override { return FALSE; }
+    HRESULT STDMETHODCALLTYPE XPackageMountLegacy( const char *, XPackageMountHandle * ) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE XPackageGetMountPathSize( XPackageMountHandle, SIZE_T * ) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE XPackageGetMountPath( XPackageMountHandle, SIZE_T, char * ) override { return E_NOTIMPL; }
+    void STDMETHODCALLTYPE XPackageCloseMountHandle( XPackageMountHandle ) override {}
+    HRESULT STDMETHODCALLTYPE XPackageGetIdentifierLegacy( const char *, SIZE_T, char * ) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE XPackageEnumeratePackages( XPackageKind, XPackageEnumerationScope, void *,
+                                                         XPackageEnumerationCallback * ) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE XPackageRegisterPackageInstalled( XTaskQueueHandle, void *, XPackageInstalledCallback *,
+                                                                XTaskQueueRegistrationToken * ) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE XPackageGetWriteStats( XPackageWriteStats * ) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE XPackageEnumerateFeaturesLegacy( const char *, void *,
+                                                               XPackageFeatureEnumerationCallback * ) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE XPackageUninstallUWPInstance( const char * ) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE XPackageEnumerateFeatures( const char *, void *,
+                                                         XPackageFeatureEnumerationCallback * ) override { return E_NOTIMPL; }
+    BOOLEAN STDMETHODCALLTYPE XPackageUninstallPackage( const char * ) override { return FALSE; }
+};
+
+static void test_base_package_license()
+{
+    IXThreadingImpl *threads = NULL;
+    XTaskQueueHandle queue = NULL;
+    XStoreContextHandle store = NULL;
+    struct package_license *license = NULL;
+    struct entitled_snapshot proof = {};
+    XStoreProduct product = {};
+    XStoreSku skus[2] = {};
+    const time_t now = time( NULL );
+
+    if ( FAILED( runtime_query( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&threads ) ) ) return;
+    if ( FAILED( threads->XTaskQueueCreate( XTaskQueueDispatchMode::Manual, XTaskQueueDispatchMode::Manual, &queue ) ) )
+    {
+        threads->Release();
+        return;
+    }
+
+    product.storeId = "B00000000001";
+    product.productKind = XStoreProductKind::Game;
+    product.isInUserCollection = TRUE;
+    product.hasDigitalDownload = FALSE;
+    product.skusCount = 1;
+    product.skus = skus;
+    skus[0].skuId = "0010";
+    skus[0].isInUserCollection = TRUE;
+    skus[0].isTrial = FALSE;
+    skus[0].collectionData.endDate = now + 3600;
+    proof.count = 1;
+    proof.products = &product;
+    proof.valid_until = ( UINT64 )now + 60;
+    proof.proof_until = 0;
+
+    CHECK( "base-package-no-proof-denied",
+           base_package_license_from_snapshot( &proof, product.storeId, threads, &license ) == E_ACCESSDENIED &&
+               !license );
+    proof.proof_until = ( UINT64 )now + 120;
+    product.isInUserCollection = FALSE;
+    CHECK( "base-package-unowned-denied",
+           base_package_license_from_snapshot( &proof, product.storeId, threads, &license ) == E_ACCESSDENIED &&
+               !license );
+    product.isInUserCollection = TRUE;
+    product.productKind = XStoreProductKind::Durable;
+    CHECK( "base-package-durable-rejected",
+           base_package_license_from_snapshot( &proof, product.storeId, threads, &license ) == E_ACCESSDENIED &&
+               !license );
+    product.productKind = XStoreProductKind::Game;
+    CHECK( "base-package-wrong-product-denied",
+           base_package_license_from_snapshot( &proof, "B00000000002", threads, &license ) == E_ACCESSDENIED &&
+               !license );
+    skus[0].isTrial = TRUE;
+    CHECK( "base-package-trial-denied",
+           base_package_license_from_snapshot( &proof, product.storeId, threads, &license ) == E_ACCESSDENIED &&
+               !license );
+    skus[0].isTrial = FALSE;
+    skus[0].collectionData.endDate = now;
+    CHECK( "base-package-expired-sku-denied",
+           base_package_license_from_snapshot( &proof, product.storeId, threads, &license ) == E_ACCESSDENIED &&
+               !license );
+    skus[0].collectionData.endDate = -1;
+    CHECK( "base-package-negative-expiry-denied",
+           base_package_license_from_snapshot( &proof, product.storeId, threads, &license ) == E_ACCESSDENIED &&
+               !license );
+    skus[0].collectionData.endDate = now + 3600;
+    CHECK( "base-package-game-granted",
+           base_package_license_from_snapshot( &proof, product.storeId, threads, &license ) == S_OK && license );
+    if ( license )
+    {
+        CHECK( "base-package-proof-bounded", license->until == proof.proof_until );
+        package_license_dispose( license );
+        license = NULL;
+    }
+    skus[0].collectionData.endDate = now + 30;
+    CHECK( "base-package-sku-bounded",
+           base_package_license_from_snapshot( &proof, product.storeId, threads, &license ) == S_OK && license &&
+               license->until == ( UINT64 )skus[0].collectionData.endDate );
+    if ( license )
+    {
+        package_license_dispose( license );
+        license = NULL;
+    }
+    product.skusCount = 2;
+    skus[1].skuId = "0017";
+    skus[1].isInUserCollection = TRUE;
+    skus[1].isTrial = FALSE;
+    skus[1].collectionData.endDate = now + 90;
+    CHECK( "base-package-longest-sku",
+           base_package_license_from_snapshot( &proof, product.storeId, threads, &license ) == S_OK && license &&
+               license->until == ( UINT64 )skus[1].collectionData.endDate );
+    if ( license )
+    {
+        package_license_dispose( license );
+        license = NULL;
+    }
+
+    FixtureCurrentPackage pkg;
+    pkg.id = "acf9a52f111122223333444444444444";
+    fixture_package_impl = &pkg;
+    char resolved[13] = {};
+    BOOL is_base = FALSE;
+    CHECK( "base-package-resolve-current",
+           store_resolve_package_id( pkg.id, resolved, &is_base ) == S_OK && !strcmp( resolved, "B00000000001" ) &&
+               is_base );
+    CHECK( "base-package-resolve-content",
+           store_resolve_package_id( "00000001111122223333444444444444", resolved, &is_base ) == S_OK &&
+               !strcmp( resolved, "B00000000001" ) && !is_base );
+    CHECK( "base-package-resolve-unknown",
+           store_resolve_package_id( "ffffffff111122223333444444444444", resolved, &is_base ) ==
+                   E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER &&
+               !is_base );
+    const char *saved_store_id = storeId;
+    storeId = "B00000000002";
+    pkg.id = "00000001111122223333444444444444";
+    CHECK( "base-package-resolve-collision",
+           store_resolve_package_id( pkg.id, resolved, &is_base ) == E_INVALIDARG && !is_base );
+    storeId = saved_store_id;
+    pkg.id = "acf9a52f111122223333444444444444";
+
+    if ( SUCCEEDED( entitled_store_create( NULL, &store ) ) )
+    {
+        XAsyncBlock acquire = {};
+        acquire.queue = queue;
+        SetEvent( bridge_gate );
+        HRESULT hr = package_license_begin( store, pkg.id, &acquire );
+        CHECK( "base-package-acquire-begins", hr == S_OK );
+        if ( SUCCEEDED( hr ) )
+        {
+            threads->XTaskQueueDispatch( queue, XTaskQueuePort::Work, 100 );
+            CHECK( "base-package-acquire-fails-closed",
+                   threads->XAsyncGetStatus( &acquire, TRUE ) == E_FAIL );
+        }
+        XAsyncBlock can_acquire = {};
+        can_acquire.queue = queue;
+        hr = can_acquire_package_begin( store, pkg.id, &can_acquire );
+        CHECK( "base-package-can-acquire-begins", hr == S_OK );
+        if ( SUCCEEDED( hr ) )
+        {
+            threads->XTaskQueueDispatch( queue, XTaskQueuePort::Work, 100 );
+            CHECK( "base-package-can-acquire-fails-closed",
+                   threads->XAsyncGetStatus( &can_acquire, TRUE ) == E_FAIL );
+        }
+        entitled_store_close( store );
+    }
+    fixture_package_impl = nullptr;
+    threads->XTaskQueueCloseHandle( queue );
+    threads->Release();
 }

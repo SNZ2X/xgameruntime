@@ -206,7 +206,7 @@ static HRESULT can_acquire_package_begin( XStoreContextHandle store, const char 
     char store_id[13];
     HRESULT hr;
     if ( !async || !identifier ) return E_INVALIDARG;
-    if ( FAILED( hr = xpackage_query_content_store( identifier, sizeof( store_id ), store_id ) ) ) return hr;
+    if ( FAILED( hr = store_resolve_package_id( identifier, store_id ) ) ) return hr;
     return can_acquire_begin( store, store_id, async, &can_acquire_package_identity );
 }
 

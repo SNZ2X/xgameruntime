@@ -296,7 +296,7 @@ static BOOLEAN package_license_unregister( XStoreLicenseHandle handle, XTaskQueu
 struct package_license_async
 {
     LONG refs, canceled, started;
-    BOOL durable;
+    BOOL durable, base_game;
     XStoreContextHandle store_context;
     UINT64 store_serial;
     char store[13], request[1024];
@@ -340,6 +340,36 @@ static HRESULT store_license_from_snapshot( struct entitled_snapshot *snapshot, 
     return E_ACCESSDENIED;
 }
 
+static HRESULT base_package_license_from_snapshot( struct entitled_snapshot *snapshot, const char *store,
+                                                   IXThreadingImpl *threading, struct package_license **out )
+{
+    UINT i, j;
+    UINT64 now = ( UINT64 )time( NULL ), best = 0;
+    *out = NULL;
+    if ( !snapshot || !store || !threading || snapshot->proof_until <= now ||
+         snapshot->count > ENTITLED_MAX_PRODUCTS || ( snapshot->count && !snapshot->products ) )
+        return E_ACCESSDENIED;
+    for ( i = 0; i < snapshot->count; i++ )
+    {
+        XStoreProduct *product = &snapshot->products[i];
+        if ( !product->storeId || strcmp( product->storeId, store ) ||
+             product->productKind != XStoreProductKind::Game || !product->isInUserCollection ||
+             !product->skus || product->skusCount > ENTITLED_MAX_SKUS )
+            continue;
+        for ( j = 0; j < product->skusCount; j++ )
+        {
+            XStoreSku *sku = &product->skus[j];
+            if ( !sku->isInUserCollection || sku->isTrial || sku->collectionData.endDate <= 0 ||
+                 ( UINT64 )sku->collectionData.endDate <= now )
+                continue;
+            UINT64 until = std::min( snapshot->proof_until, ( UINT64 )sku->collectionData.endDate );
+            if ( until > best ) best = until;
+        }
+    }
+    if ( !best ) return E_ACCESSDENIED;
+    return package_license_create( threading, best, out );
+}
+
 static HRESULT package_license_from_snapshot( struct entitled_snapshot *snapshot, const char *store,
                                               IXThreadingImpl *threading, struct package_license **out )
 {
@@ -370,7 +400,10 @@ static DWORD WINAPI package_license_acquire_worker( void *arg )
     if ( SUCCEEDED( hr ) )
         hr = context->durable
                  ? durable_license_from_snapshot( snapshot, context->store, context->threading, &context->license )
-                 : package_license_from_snapshot( snapshot, context->store, context->threading, &context->license );
+                 : context->base_game
+                       ? base_package_license_from_snapshot( snapshot, context->store, context->threading,
+                                                             &context->license )
+                       : package_license_from_snapshot( snapshot, context->store, context->threading, &context->license );
     if ( snapshot ) entitled_snapshot_release( snapshot );
     if ( InterlockedCompareExchange( &context->canceled, 0, 0 ) ) hr = E_ABORT;
     xodus_store_license_note( context->durable ? "store-durable-license-result" : "store-package-license-result", hr );
@@ -437,29 +470,21 @@ static HRESULT package_license_begin( XStoreContextHandle store, const char *ide
     context->refs = 1;
     context->store_context = store;
     context->store_serial = serial;
-    if ( FAILED( hr = xpackage_query_content_store( identifier, sizeof( context->store ), context->store ) ) )
+    if ( FAILED( hr = store_resolve_package_id( identifier, context->store, &context->base_game, TRUE ) ) )
     {
-        /* Passive classification only. Keep the original lookup result. */
-        DWORD saved_error = GetLastError();
-        IXPackageImpl *package = NULL;
-        char current[33] = {};
-        HRESULT current_hr = QueryApiImpl( CLSID_XPackageImpl, IID_IXPackageImpl, (void **)&package );
-        if ( SUCCEEDED( current_hr ) )
-        {
-            current_hr = package->XPackageGetCurrentProcessPackageIdentifier( sizeof( current ), current );
-            package->Release();
-        }
-        xodus_store_license_note( "store-package-current-id-query", current_hr );
-        if ( SUCCEEDED( current_hr ) )
-            xodus_store_license_note( "store-package-current-id-match", !strcmp( current, identifier ) ? S_OK : S_FALSE );
-        SetLastError( saved_error );
         free( context );
         return hr;
     }
-    snprintf( context->request, sizeof( context->request ),
-              "<Request><ParentProductId>%s</ParentProductId><ProductId>%s</ProductId>"
-              "<ProductKinds>2</ProductKinds><Market>US</Market><Language>en-US</Language></Request>",
-              GetStoreProductId(), context->store );
+    if ( context->base_game )
+        snprintf( context->request, sizeof( context->request ),
+                  "<Request><ParentProductId>%s</ParentProductId>"
+                  "<ProductKinds>4</ProductKinds><Market>US</Market><Language>en-US</Language></Request>",
+                  GetStoreProductId() );
+    else
+        snprintf( context->request, sizeof( context->request ),
+                  "<Request><ParentProductId>%s</ParentProductId><ProductId>%s</ProductId>"
+                  "<ProductKinds>2</ProductKinds><Market>US</Market><Language>en-US</Language></Request>",
+                  GetStoreProductId(), context->store );
     if ( FAILED( hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&context->threading ) ) )
     {
         free( context );

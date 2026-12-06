@@ -696,7 +696,26 @@
       "runtime-public-package-null-result",
       "runtime-public-package-clears-result",
       "runtime-current-game-invalid-context",
-      "runtime-current-game-no-missing-config-grant"
+      "runtime-current-game-no-missing-config-grant",
+      "base-package-no-proof-denied",
+      "base-package-unowned-denied",
+      "base-package-durable-rejected",
+      "base-package-wrong-product-denied",
+      "base-package-trial-denied",
+      "base-package-expired-sku-denied",
+      "base-package-negative-expiry-denied",
+      "base-package-game-granted",
+      "base-package-proof-bounded",
+      "base-package-sku-bounded",
+      "base-package-longest-sku",
+      "base-package-resolve-current",
+      "base-package-resolve-content",
+      "base-package-resolve-unknown",
+      "base-package-resolve-collision",
+      "base-package-acquire-begins",
+      "base-package-acquire-fails-closed",
+      "base-package-can-acquire-begins",
+      "base-package-can-acquire-fails-closed"
     ]
   },
   "package-content": {

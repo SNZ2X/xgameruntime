@@ -650,6 +650,55 @@ static HRESULT catalog_result ( XAsyncBlock *async, XStoreProductQueryHandle *ou
     return hr;
 }
 
+/* Resolve an installed package identifier to its Store product ID. Content
+ * packages are matched via xpackage_query_content_store; the running game's
+ * own package identifier is matched via XPackageGetCurrentProcessPackageIdentifier
+ * and bound to GetStoreProductId(). This only resolves an ID; the caller still
+ * verifies signed ownership before granting anything. */
+static HRESULT store_resolve_package_id ( const char *identifier, char store[13], BOOL *is_base_game = NULL,
+                                          BOOL report_current_probe = FALSE )
+{
+    if ( store )
+        store[0] = 0;
+    if ( is_base_game )
+        *is_base_game = FALSE;
+    if ( !identifier || !store )
+        return E_INVALIDARG;
+    HRESULT hr = xpackage_query_content_store ( identifier, 13, store );
+    if ( FAILED ( hr ) && hr != E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER )
+        return hr;
+    DWORD saved_error = GetLastError ();
+    IXPackageImpl *package = NULL;
+    HRESULT current_hr = QueryApiImpl ( CLSID_XPackageImpl, IID_IXPackageImpl, (void **)&package );
+    char current[33]{};
+    if ( SUCCEEDED ( current_hr ) )
+    {
+        current_hr = package->XPackageGetCurrentProcessPackageIdentifier ( sizeof ( current ), current );
+        package->Release ();
+    }
+    if ( report_current_probe && FAILED ( hr ) )
+    {
+        xodus_store_license_note ( "store-package-current-id-query", current_hr );
+        if ( SUCCEEDED ( current_hr ) )
+            xodus_store_license_note ( "store-package-current-id-match",
+                                       !strcmp ( current, identifier ) ? S_OK : S_FALSE );
+    }
+    SetLastError ( saved_error );
+    if ( SUCCEEDED ( current_hr ) && !strcmp ( current, identifier ) )
+    {
+        const char *base = GetStoreProductId ();
+        if ( !entitled_id ( base ) )
+            return E_GAME_MISSING_GAME_CONFIG;
+        if ( SUCCEEDED ( hr ) && strcmp ( store, base ) )
+            return E_INVALIDARG; /* A GUID cannot identify two products. */
+        strcpy ( store, base );
+        if ( is_base_game )
+            *is_base_game = TRUE;
+        return S_OK;
+    }
+    return hr;
+}
+
 static HRESULT catalog_package_begin ( XStoreContextHandle store, UINT32 kinds, const char *identifier,
                                        XAsyncBlock *async )
 {
@@ -660,28 +709,7 @@ static HRESULT catalog_package_begin ( XStoreContextHandle store, UINT32 kinds, 
     if ( FAILED ( hr ) )
         return hr;
     char id[13];
-    /* The installed package index validates identity/layout/current-title scope.
-     * It only resolves an ID. The catalog worker still verifies ownership. */
-    hr = xpackage_query_content_store ( identifier, sizeof ( id ), id );
-    if ( FAILED ( hr ) && hr != E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER )
-        return hr;
-    IXPackageImpl *package = NULL;
-    if ( SUCCEEDED ( QueryApiImpl ( CLSID_XPackageImpl, IID_IXPackageImpl, (void **)&package ) ) )
-    {
-        char current[33];
-        HRESULT current_hr = package->XPackageGetCurrentProcessPackageIdentifier ( sizeof ( current ), current );
-        package->Release ();
-        if ( SUCCEEDED ( current_hr ) && !strcmp ( current, identifier ) )
-        {
-            const char *base = GetStoreProductId ();
-            if ( !entitled_id ( base ) )
-                return E_GAME_MISSING_GAME_CONFIG;
-            if ( SUCCEEDED ( hr ) && strcmp ( id, base ) )
-                return E_INVALIDARG; /* A GUID cannot identify two products. */
-            strcpy ( id, base );
-            hr = S_OK;
-        }
-    }
+    hr = store_resolve_package_id ( identifier, id );
     if ( FAILED ( hr ) )
         return hr;
     const char *ids[] = { id };
