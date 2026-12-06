@@ -695,6 +695,17 @@
       "runtime-public-package-null-identifier",
       "runtime-public-package-null-result",
       "runtime-public-package-clears-result",
+      "runtime-collections-invalid-context",
+      "runtime-collections-null-ticket",
+      "runtime-collections-empty-ticket",
+      "runtime-collections-null-async",
+      "runtime-collections-size-null",
+      "runtime-collections-result-null",
+      "runtime-purchase-invalid-context",
+      "runtime-purchase-null-ticket",
+      "runtime-purchase-null-async",
+      "runtime-purchase-size-null",
+      "runtime-purchase-result-null",
       "runtime-current-game-invalid-context",
       "runtime-current-game-no-missing-config-grant"
     ]

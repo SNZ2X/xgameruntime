@@ -2,6 +2,7 @@
 #pragma once
 #include <windows.h>
 #include "CollectionMetadata.h"
+#include "UserStoreId.h"
 HRESULT xodus_store_package_updates_xml( const char *, SIZE_T, char **, UINT16 * );
 HRESULT xodus_store_license_body( const char **, SIZE_T, const char *, char **,
                                   BOOL include_collection_data = FALSE );

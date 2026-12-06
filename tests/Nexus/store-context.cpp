@@ -22,6 +22,40 @@ static HRESULT query_game_license( XStoreGameLicense *out, const std::atomic<boo
     return canceled ? E_ABORT : verdict;
 }
 }
+static std::atomic<bool> key_gate{false};
+static std::atomic<int> key_entered{0}, key_canceled_observed{0};
+static HRESULT key_verdict = S_OK;
+static std::string key_last_type, key_last_publisher;
+HRESULT xodus_user_store_id_body( const char *type, const char *ticket, const char *publisher, char **body )
+{
+    if ( !body ) return E_INVALIDARG;
+    *body = nullptr;
+    if ( !type || !ticket || !*ticket ) return E_INVALIDARG;
+    key_last_type = type;
+    key_last_publisher = publisher ? publisher : "";
+    *body = strdup( type );
+    return *body ? S_OK : E_OUTOFMEMORY;
+}
+HRESULT xodus_user_store_id_xml( const char *, SIZE_T, char **out, LONG *canceled, ULONGLONG )
+{
+    if ( !out ) return E_INVALIDARG;
+    *out = nullptr;
+    ++key_entered;
+    for ( int i = 0; key_gate && ( !canceled || !InterlockedCompareExchange( canceled, 0, 0 ) ) && i < 500; ++i )
+        Sleep( 1 );
+    if ( canceled && InterlockedCompareExchange( canceled, 0, 0 ) )
+    {
+        ++key_canceled_observed;
+        return E_ABORT;
+    }
+    if ( FAILED( key_verdict ) ) return key_verdict;
+    *out = strdup( "synthetic.store.key" );
+    return *out ? S_OK : E_OUTOFMEMORY;
+}
+HRESULT xodus_user_store_id_xml( const char *req, SIZE_T size, char **out )
+{
+    return xodus_user_store_id_xml( req, size, out, nullptr, 0 );
+}
 using namespace nexus_store_context;
 static unsigned checks=0,failures=0;
 #define CHECK(expr) do { ++checks; if(!(expr)){++failures;printf("FAIL line=%d\n",__LINE__);} } while(0)
@@ -145,6 +179,81 @@ int main()
     CHECK(done->Cancel()==S_OK && late.calls==1);
     done->Release();Sleep(10);
     CHECK(late.refs==1);
+    {
+        HSTRING ticket = nullptr, publisher = nullptr, out_key = nullptr;
+        IInspectable *raw_op = nullptr;
+        IAsyncOperation_HSTRING_ *key_op = nullptr;
+        IAsyncInfo_ *key_info = nullptr;
+        CHECK(WindowsCreateString(L"synthetic-ticket", 16, &ticket) == S_OK);
+        CHECK(WindowsCreateString(L"pub-user", 8, &publisher) == S_OK);
+        CHECK(ctx->GetCustomerCollectionsIdAsync(nullptr, nullptr, &raw_op) == E_INVALIDARG && !raw_op);
+        CHECK(ctx->GetCustomerCollectionsIdAsync(ticket, nullptr, nullptr) == E_POINTER);
+        /* WinRT represents an empty HSTRING as NULL; optional publisherUserId must succeed. */
+        key_verdict = S_OK; key_gate = false;
+        CHECK(ctx->GetCustomerCollectionsIdAsync(ticket, nullptr, &raw_op) == S_OK && raw_op);
+        if (raw_op)
+        {
+            CHECK(raw_op->QueryInterface(IID_IAsyncOperation_HSTRING, (void **)&key_op) == S_OK);
+            CHECK(raw_op->QueryInterface(IID_IAsyncInfo_, (void **)&key_info) == S_OK);
+            int st = STATUS_STARTED;
+            for (int i = 0; i < 3000; ++i) { if (key_info->get_Status(&st) != S_OK || st != STATUS_STARTED) break; Sleep(1); }
+            CHECK(st == STATUS_COMPLETED && key_last_type == "Collections" && key_last_publisher.empty());
+            CHECK(key_op->GetResults(&out_key) == S_OK && out_key);
+            if (out_key)
+            {
+                UINT32 len = 0;
+                const WCHAR *raw = WindowsGetStringRawBuffer(out_key, &len);
+                CHECK(len == 19 && !wcscmp(raw, L"synthetic.store.key"));
+                WindowsDeleteString(out_key);
+                out_key = nullptr;
+            }
+            key_info->Release(); key_op->Release(); raw_op->Release(); raw_op = nullptr;
+        }
+        CHECK(ctx->GetCustomerPurchaseIdAsync(ticket, publisher, &raw_op) == S_OK && raw_op);
+        if (raw_op)
+        {
+            CHECK(raw_op->QueryInterface(IID_IAsyncOperation_HSTRING, (void **)&key_op) == S_OK);
+            CHECK(raw_op->QueryInterface(IID_IAsyncInfo_, (void **)&key_info) == S_OK);
+            int st = STATUS_STARTED;
+            for (int i = 0; i < 3000; ++i) { if (key_info->get_Status(&st) != S_OK || st != STATUS_STARTED) break; Sleep(1); }
+            CHECK(st == STATUS_COMPLETED && key_last_type == "Purchase" && key_last_publisher == "pub-user");
+            CHECK(key_op->GetResults(&out_key) == S_OK && out_key);
+            if (out_key) { WindowsDeleteString(out_key); out_key = nullptr; }
+            key_info->Release(); key_op->Release(); raw_op->Release(); raw_op = nullptr;
+        }
+        key_gate = true; key_entered = 0; key_canceled_observed = 0;
+        CHECK(ctx->GetCustomerCollectionsIdAsync(ticket, nullptr, &raw_op) == S_OK && raw_op);
+        if (raw_op)
+        {
+            CHECK(raw_op->QueryInterface(IID_IAsyncOperation_HSTRING, (void **)&key_op) == S_OK);
+            CHECK(raw_op->QueryInterface(IID_IAsyncInfo_, (void **)&key_info) == S_OK);
+            for (int i = 0; i < 1000 && !key_entered; ++i) Sleep(1);
+            CHECK(key_entered == 1);
+            CHECK(key_info->Cancel() == S_OK);
+            int st = STATUS_STARTED;
+            CHECK(key_info->get_Status(&st) == S_OK && st == STATUS_CANCELED);
+            out_key = reinterpret_cast<HSTRING>(1);
+            CHECK(key_op->GetResults(&out_key) == E_ABORT && !out_key);
+            for (int i = 0; i < 1000 && !key_canceled_observed; ++i) Sleep(1);
+            CHECK(key_canceled_observed == 1);
+            key_info->Release(); key_op->Release(); raw_op->Release(); raw_op = nullptr;
+        }
+        key_gate = false; key_verdict = E_ACCESSDENIED;
+        CHECK(ctx->GetCustomerPurchaseIdAsync(ticket, nullptr, &raw_op) == S_OK && raw_op);
+        if (raw_op)
+        {
+            CHECK(raw_op->QueryInterface(IID_IAsyncOperation_HSTRING, (void **)&key_op) == S_OK);
+            CHECK(raw_op->QueryInterface(IID_IAsyncInfo_, (void **)&key_info) == S_OK);
+            int st = STATUS_STARTED;
+            for (int i = 0; i < 3000; ++i) { if (key_info->get_Status(&st) != S_OK || st != STATUS_STARTED) break; Sleep(1); }
+            CHECK(st == STATUS_ERROR);
+            out_key = reinterpret_cast<HSTRING>(1);
+            CHECK(key_op->GetResults(&out_key) == E_ACCESSDENIED && !out_key);
+            key_info->Release(); key_op->Release(); raw_op->Release(); raw_op = nullptr;
+        }
+        WindowsDeleteString(ticket);
+        WindowsDeleteString(publisher);
+    }
     activation->Release();
     statics->Release();
     ctx->Release();

@@ -55,6 +55,18 @@ void xodus_store_license_note(const char *phase, HRESULT hr)
 {
     if (!strcmp(phase, "store-entitled-result")) { worker_hr = hr; SetEvent(worker_result); }
 }
+HRESULT xodus_user_store_id_body(const char *, const char *, const char *, char **)
+{
+    return E_NOTIMPL;
+}
+HRESULT xodus_user_store_id_xml(const char *, SIZE_T, char **)
+{
+    return E_NOTIMPL;
+}
+HRESULT xodus_user_store_id_xml(const char *, SIZE_T, char **, LONG *, ULONGLONG)
+{
+    return E_NOTIMPL;
+}
 static BOOL WINAPI FixturePublicSend(HINTERNET, LPCWSTR, DWORD, void *, DWORD, DWORD, DWORD_PTR)
 {
     ++public_sends; SetLastError(ERROR_CANCELLED); return FALSE;

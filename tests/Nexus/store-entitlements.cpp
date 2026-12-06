@@ -3675,6 +3675,36 @@ int main( int argc, char **argv )
         public_result = ( void * )1;
         CHECK( "runtime-public-package-clears-result", store_api->XStoreQueryProductForPackageResult( &public_query,
             &public_result ) == E_INVALIDARG && !public_result );
+        XAsyncBlock invalid_store_id = { 0 };
+        CHECK( "runtime-collections-invalid-context",
+               store_api->XStoreGetUserCollectionsIdAsync( ( void * )1, "synthetic-service-ticket", NULL,
+                                                            &invalid_store_id ) == E_INVALIDARG );
+        CHECK( "runtime-collections-null-ticket",
+               store_api->XStoreGetUserCollectionsIdAsync( store, NULL, NULL, &invalid_store_id ) ==
+                   E_INVALIDARG );
+        CHECK( "runtime-collections-empty-ticket",
+               store_api->XStoreGetUserCollectionsIdAsync( store, "", NULL, &invalid_store_id ) ==
+                   E_INVALIDARG );
+        CHECK( "runtime-collections-null-async",
+               store_api->XStoreGetUserCollectionsIdAsync( store, "synthetic-service-ticket", NULL, NULL ) ==
+                   E_INVALIDARG );
+        CHECK( "runtime-collections-size-null",
+               store_api->XStoreGetUserCollectionsIdResultSize( NULL, NULL ) == E_INVALIDARG );
+        CHECK( "runtime-collections-result-null",
+               store_api->XStoreGetUserCollectionsIdResult( NULL, 0, NULL ) == E_INVALIDARG );
+        CHECK( "runtime-purchase-invalid-context",
+               store_api->XStoreGetUserPurchaseIdAsync( ( void * )1, "synthetic-service-ticket", NULL,
+                                                        &invalid_store_id ) == E_INVALIDARG );
+        CHECK( "runtime-purchase-null-ticket",
+               store_api->XStoreGetUserPurchaseIdAsync( store, NULL, NULL, &invalid_store_id ) ==
+                   E_INVALIDARG );
+        CHECK( "runtime-purchase-null-async",
+               store_api->XStoreGetUserPurchaseIdAsync( store, "synthetic-service-ticket", NULL, NULL ) ==
+                   E_INVALIDARG );
+        CHECK( "runtime-purchase-size-null",
+               store_api->XStoreGetUserPurchaseIdResultSize( NULL, NULL ) == E_INVALIDARG );
+        CHECK( "runtime-purchase-result-null",
+               store_api->XStoreGetUserPurchaseIdResult( NULL, 0, NULL ) == E_INVALIDARG );
         XAsyncBlock invalid_license = { 0 };
         CHECK( "runtime-current-game-invalid-context",
                store_api->XStoreQueryGameLicenseAsync( ( void * )1, &invalid_license ) == E_INVALIDARG );

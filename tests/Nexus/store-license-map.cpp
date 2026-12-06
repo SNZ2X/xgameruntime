@@ -21,6 +21,18 @@ static HRESULT query_addon_licenses(AddonLicenseSnapshot *out)
     return E_ACCESSDENIED;
 }
 } // namespace nexus_store_context
+HRESULT xodus_user_store_id_body(const char *, const char *, const char *, char **)
+{
+    return E_NOTIMPL;
+}
+HRESULT xodus_user_store_id_xml(const char *, SIZE_T, char **)
+{
+    return E_NOTIMPL;
+}
+HRESULT xodus_user_store_id_xml(const char *, SIZE_T, char **, LONG *, ULONGLONG)
+{
+    return E_NOTIMPL;
+}
 using namespace nexus_store_context;
 static unsigned checks, failures;
 #define CHECK(e)                                                                                                  \

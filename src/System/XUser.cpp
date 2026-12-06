@@ -133,6 +133,7 @@ static void auth_metadata( const char *phase, XUserHandle user, HRESULT hr, DWOR
                                           "store-license-begin",
                                           "store-license-size",
                                           "store-license-result",
+                                          "user-store-id",
                                           "store-can-acquire-package-begin",
                                           "store-can-acquire-store-begin",
                                           "store-package-license-begin",
@@ -425,6 +426,147 @@ HRESULT xodus_store_license_xml( const char *request, SIZE_T request_size, char 
 HRESULT xodus_store_license_xml( const char *request, SIZE_T request_size, char **token )
 {
     return xodus_store_license_xml( request, request_size, token, nullptr, 0 );
+}
+
+static BOOL user_store_id_clean_text( const char *text, SIZE_T max_len, BOOL allow_empty )
+{
+    SIZE_T i = 0;
+    if ( !text ) return allow_empty;
+    for ( ; text[i]; ++i )
+    {
+        unsigned char c = static_cast<unsigned char>( text[i] );
+        if ( i >= max_len || c < 0x20 || c == 0x7f ) return FALSE;
+    }
+    return allow_empty || i > 0;
+}
+
+static BOOL user_store_id_parse_u32( const char *text, UINT32 *out )
+{
+    UINT64 value = 0;
+    SIZE_T i = 0;
+    if ( !text || !*text ) return FALSE;
+    for ( ; text[i]; ++i )
+    {
+        if ( text[i] < '0' || text[i] > '9' || i >= 10 ) return FALSE;
+        value = value * 10 + static_cast<UINT64>( text[i] - '0' );
+        if ( value > UINT32_MAX ) return FALSE;
+    }
+    *out = static_cast<UINT32>( value );
+    return TRUE;
+}
+
+/* The User Store ID key is minted by the Microsoft Store service from the
+ * publisher's service ticket and the signed-in Xbox account. The backend
+ * performs that exchange; the runtime only frames the request and returns the
+ * genuine key, never a locally generated one. */
+HRESULT xodus_user_store_id_body( const char *key_type, const char *service_ticket, const char *publisher_user_id,
+                                  char **body )
+{
+    xmlDocPtr doc;
+    xmlNodePtr root;
+    xmlChar *xml = NULL;
+    int size;
+
+    if ( !body ) return E_INVALIDARG;
+    *body = NULL;
+    if ( !key_type || ( strcmp( key_type, "Collections" ) && strcmp( key_type, "Purchase" ) ) ) return E_INVALIDARG;
+    if ( !user_store_id_clean_text( service_ticket, 32768, FALSE ) ) return E_INVALIDARG;
+    if ( !user_store_id_clean_text( publisher_user_id, 512, TRUE ) ) return E_INVALIDARG;
+    if ( !( doc = xmlNewDoc( BAD_CAST "1.0" ) ) ) return E_OUTOFMEMORY;
+    root = xmlNewNode( NULL, BAD_CAST "StoreUserStoreIdRequest" );
+    if ( !root )
+    {
+        xmlFreeDoc( doc );
+        return E_OUTOFMEMORY;
+    }
+    xmlDocSetRootElement( doc, root );
+    xmlNewTextChild( root, NULL, BAD_CAST "KeyType", BAD_CAST key_type );
+    xmlNewTextChild( root, NULL, BAD_CAST "ServiceTicket", BAD_CAST service_ticket );
+    if ( publisher_user_id && *publisher_user_id )
+        xmlNewTextChild( root, NULL, BAD_CAST "PublisherUserId", BAD_CAST publisher_user_id );
+    xmlDocDumpMemory( doc, &xml, &size );
+    xmlFreeDoc( doc );
+    if ( !xml ) return E_OUTOFMEMORY;
+    if ( size <= 0 || size > 0xffff )
+    {
+        if ( size > 0 ) SecureZeroMemory( xml, static_cast<SIZE_T>( size ) );
+        xmlFree( xml );
+        return E_INVALIDARG;
+    }
+    *body = strdup( ( char * )xml );
+    SecureZeroMemory( xml, static_cast<SIZE_T>( size ) );
+    xmlFree( xml );
+    return *body ? S_OK : E_OUTOFMEMORY;
+}
+
+HRESULT xodus_user_store_id_xml( const char *request, SIZE_T request_size, char **key, LONG *canceled,
+                                 ULONGLONG deadline )
+{
+    char *response = NULL, *code = NULL;
+    UINT16 response_size = 0;
+    xmlDocPtr doc = NULL;
+    xmlNodePtr root;
+    HRESULT hr;
+    UINT32 value = 0;
+    DWORD timeout = 95000;
+
+    if ( !key ) return E_INVALIDARG;
+    *key = NULL;
+    if ( !request || !request_size || request_size > 0xffff ) return E_INVALIDARG;
+    if ( canceled && InterlockedCompareExchange( canceled, 0, 0 ) ) return E_ABORT;
+    if ( deadline )
+    {
+        const auto now = GetTickCount64();
+        if ( now >= deadline ) return HRESULT_FROM_WIN32( ERROR_TIMEOUT );
+        timeout = static_cast<DWORD>( std::min<ULONGLONG>( timeout, deadline - now ) );
+    }
+    if ( FAILED( hr = xodus_request_with_shared_cancellation( 7, request, static_cast<UINT16>( request_size ),
+                                                              &response, &response_size, timeout, nullptr, canceled ) ) )
+        goto cleanup;
+    if ( !response || !response_size || strstr( response, "<!DOCTYPE" ) || strstr( response, "<!ENTITY" ) ||
+         !( doc = xmlReadMemory( response, response_size, NULL, NULL,
+                                 XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING ) ) )
+    {
+        hr = E_UNEXPECTED;
+        goto cleanup;
+    }
+    root = xmlDocGetRootElement( doc );
+    if ( doc->intSubset || doc->extSubset || !root || strcmp( ( char * )root->name, "StoreUserStoreIdResponse" ) ||
+         !( code = xml_child_content( root, "Hresult" ) ) || !user_store_id_parse_u32( code, &value ) )
+    {
+        hr = E_UNEXPECTED;
+        goto cleanup;
+    }
+    hr = ( HRESULT )value;
+    if ( SUCCEEDED( hr ) )
+    {
+        *key = xml_child_content( root, "Key" );
+        if ( !user_store_id_clean_text( *key, 32768, FALSE ) )
+        {
+            if ( *key )
+            {
+                SecureZeroMemory( *key, strlen( *key ) );
+                free( *key );
+                *key = NULL;
+            }
+            hr = E_UNEXPECTED;
+        }
+    }
+cleanup:
+    auth_metadata( "user-store-id", NULL, hr, 0, FALSE, FALSE );
+    if ( doc ) xmlFreeDoc( doc );
+    if ( response )
+    {
+        SecureZeroMemory( response, response_size );
+        free( response );
+    }
+    free( code );
+    return hr;
+}
+
+HRESULT xodus_user_store_id_xml( const char *request, SIZE_T request_size, char **key )
+{
+    return xodus_user_store_id_xml( request, request_size, key, nullptr, 0 );
 }
 
 #include "User/Tickets.h"

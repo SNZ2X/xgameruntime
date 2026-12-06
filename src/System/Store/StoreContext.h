@@ -9,6 +9,7 @@
 #include <inspectable.h>
 #include <winstring.h>
 #include <atomic>
+#include <cstring>
 #include <ctime>
 #include <cstdio>
 #include <new>
@@ -17,6 +18,7 @@
 #include <string>
 #include <algorithm>
 #include "StoreLicenseData.h"
+#include "UserStoreId.h"
 
 namespace nexus_store_context
 {
@@ -29,6 +31,8 @@ static const GUID IID_IStoreContext = { 0xac98b6be, 0xf4fd, 0x4912, { 0xba, 0xbd
 static const GUID IID_IStoreAppLicense = { 0xf389f9de, 0x73c0, 0x45ce, { 0x9b, 0xab, 0xb2, 0xfe, 0x3e, 0x5e, 0xaf, 0xd3 } };
 /* IAsyncOperation<StoreAppLicense> (parameterized interface ID) */
 static const GUID IID_IAsyncOperation_StoreAppLicense = { 0x3866370b, 0xafc6, 0x5d01, { 0x84, 0xc2, 0x45, 0x74, 0x62, 0x8d, 0xe5, 0x39 } };
+/* IAsyncOperation<HSTRING> (parameterized interface ID) */
+static const GUID IID_IAsyncOperation_HSTRING = { 0x3e1fe603, 0xf897, 0x5263, { 0xb3, 0x28, 0x08, 0x06, 0x42, 0x6b, 0x8a, 0x79 } };
 
 enum : int { STATUS_STARTED = 0, STATUS_COMPLETED = 1, STATUS_CANCELED = 2, STATUS_ERROR = 3 };
 
@@ -80,6 +84,21 @@ struct IAsyncOperation_StoreAppLicense : IInspectable
     virtual HRESULT STDMETHODCALLTYPE put_Completed( ICompletedHandler_ *handler ) = 0;
     virtual HRESULT STDMETHODCALLTYPE get_Completed( ICompletedHandler_ **handler ) = 0;
     virtual HRESULT STDMETHODCALLTYPE GetResults( IStoreAppLicense_ **license ) = 0;
+};
+
+struct IAsyncOperation_HSTRING_;
+
+/* AsyncOperationCompletedHandler<HSTRING> */
+struct ICompletedHandler_HSTRING_ : IUnknown
+{
+    virtual HRESULT STDMETHODCALLTYPE Invoke( IAsyncOperation_HSTRING_ *operation, int status ) = 0;
+};
+
+struct IAsyncOperation_HSTRING_ : IInspectable
+{
+    virtual HRESULT STDMETHODCALLTYPE put_Completed( ICompletedHandler_HSTRING_ *handler ) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_Completed( ICompletedHandler_HSTRING_ **handler ) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetResults( HSTRING *results ) = 0;
 };
 
 struct IStoreContext_ : IInspectable
@@ -451,6 +470,315 @@ public:
     }
 };
 
+/* IAsyncOperation<HSTRING> for the User Store ID APIs. The bridge exchange runs
+ * on a worker thread; a canceled operation aborts the bridge request, discards
+ * its key and never claims success. */
+class StoreKeyOperation final : public IAsyncOperation_HSTRING_, public IAsyncInfo_
+{
+    std::atomic<ULONG> refs{ 1 };
+    SRWLOCK lock = SRWLOCK_INIT;
+    int status = STATUS_STARTED;
+    BOOL handler_set = FALSE;
+    bool closed = false;
+    LONG canceled = 0;
+    HRESULT error = S_OK;
+    ICompletedHandler_HSTRING_ *handler = nullptr;
+    HSTRING key = nullptr;
+    char *request = nullptr;
+
+    static void wipe_string( std::string &value )
+    {
+        if ( !value.empty() ) SecureZeroMemory( value.data(), value.size() );
+        value.clear();
+    }
+    static void wipe_wstring( std::wstring &value )
+    {
+        if ( !value.empty() ) SecureZeroMemory( value.data(), value.size() * sizeof( WCHAR ) );
+        value.clear();
+    }
+    static bool utf8( HSTRING value, std::string &out )
+    {
+        out.clear();
+        UINT32 length = 0;
+        const WCHAR *wide = value ? WindowsGetStringRawBuffer( value, &length ) : nullptr;
+        if ( !wide || !length ) return true;
+        for ( UINT32 i = 0; i < length; ++i )
+            if ( !wide[i] ) return false;
+        const int size = WideCharToMultiByte( CP_UTF8, WC_ERR_INVALID_CHARS, wide, static_cast<int>( length ),
+                                              nullptr, 0, nullptr, nullptr );
+        if ( size <= 0 ) return false;
+        out.assign( static_cast<size_t>( size ), '\0' );
+        if ( !WideCharToMultiByte( CP_UTF8, WC_ERR_INVALID_CHARS, wide, static_cast<int>( length ), out.data(), size,
+                                   nullptr, nullptr ) )
+        {
+            wipe_string( out );
+            return false;
+        }
+        return true;
+    }
+    static HRESULT to_hstring( const char *text, HSTRING *out )
+    {
+        if ( !out ) return E_POINTER;
+        *out = nullptr;
+        if ( !text || !*text ) return S_OK;
+        const int length = MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, nullptr, 0 );
+        if ( length <= 0 ) return E_FAIL;
+        std::wstring wide( static_cast<size_t>( length ), L'\0' );
+        if ( !MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, wide.data(), length ) )
+        {
+            wipe_wstring( wide );
+            return E_FAIL;
+        }
+        const HRESULT hr = WindowsCreateString( wide.c_str(), static_cast<UINT32>( length - 1 ), out );
+        wipe_wstring( wide );
+        return hr;
+    }
+
+    static DWORD WINAPI worker( void *arg )
+    {
+        auto *operation = static_cast<StoreKeyOperation *>( arg );
+        ICompletedHandler_HSTRING_ *notify = nullptr;
+        char *answer = nullptr;
+        HSTRING value = nullptr;
+        HRESULT hr = E_ABORT;
+        if ( !InterlockedCompareExchange( &operation->canceled, 0, 0 ) && operation->request )
+            hr = xodus_user_store_id_xml( operation->request, strlen( operation->request ), &answer,
+                                          &operation->canceled, 0 );
+        if ( SUCCEEDED( hr ) && InterlockedCompareExchange( &operation->canceled, 0, 0 ) ) hr = E_ABORT;
+        if ( SUCCEEDED( hr ) ) hr = to_hstring( answer, &value );
+        if ( answer )
+        {
+            SecureZeroMemory( answer, strlen( answer ) );
+            free( answer );
+        }
+
+        AcquireSRWLockExclusive( &operation->lock );
+        if ( operation->status != STATUS_STARTED )
+        {
+            ReleaseSRWLockExclusive( &operation->lock );
+            if ( value ) WindowsDeleteString( value );
+            operation->Release();
+            return 0;
+        }
+        operation->key = value;
+        operation->error = hr;
+        operation->status = SUCCEEDED( hr ) ? STATUS_COMPLETED : STATUS_ERROR;
+        const int terminal = operation->status;
+        notify = operation->handler;
+        if ( notify ) notify->AddRef();
+        ReleaseSRWLockExclusive( &operation->lock );
+        if ( notify )
+        {
+            notify->Invoke( operation, terminal );
+            notify->Release();
+        }
+        operation->Release(); /* worker reference */
+        return 0;
+    }
+
+public:
+    HRESULT start( const char *type, HSTRING ticket, HSTRING publisher )
+    {
+        if ( !ticket ) return E_INVALIDARG;
+        try
+        {
+            std::string ticket_utf8, publisher_utf8;
+            if ( !utf8( ticket, ticket_utf8 ) || ticket_utf8.empty() || !utf8( publisher, publisher_utf8 ) )
+            {
+                wipe_string( ticket_utf8 );
+                wipe_string( publisher_utf8 );
+                return E_INVALIDARG;
+            }
+            const HRESULT body_hr = xodus_user_store_id_body(
+                type, ticket_utf8.c_str(), publisher_utf8.empty() ? nullptr : publisher_utf8.c_str(), &request );
+            wipe_string( ticket_utf8 );
+            wipe_string( publisher_utf8 );
+            if ( FAILED( body_hr ) ) return body_hr;
+        }
+        catch ( const std::bad_alloc & )
+        {
+            return E_OUTOFMEMORY;
+        }
+        AddRef(); /* worker reference */
+        HANDLE thread = CreateThread( nullptr, 0, worker, this, 0, nullptr );
+        if ( !thread )
+        {
+            Release();
+            return HRESULT_FROM_WIN32( GetLastError() );
+        }
+        CloseHandle( thread );
+        return S_OK;
+    }
+
+    ~StoreKeyOperation()
+    {
+        if ( handler ) handler->Release();
+        if ( key )
+        {
+            WindowsDeleteString( key );
+            key = nullptr;
+        }
+        if ( request )
+        {
+            SecureZeroMemory( request, strlen( request ) );
+            free( request );
+            request = nullptr;
+        }
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface( REFIID iid, void **out ) override
+    {
+        if ( !out ) return E_POINTER;
+        if ( IsEqualGUID( iid, IID_IUnknown ) || IsEqualGUID( iid, IID_IInspectable ) ||
+             IsEqualGUID( iid, IID_IAgileObject_ ) || IsEqualGUID( iid, IID_IAsyncOperation_HSTRING ) )
+            *out = static_cast<IAsyncOperation_HSTRING_ *>( this );
+        else if ( IsEqualGUID( iid, IID_IAsyncInfo_ ) )
+            *out = static_cast<IAsyncInfo_ *>( this );
+        else
+        {
+            *out = nullptr;
+            return E_NOINTERFACE;
+        }
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        const ULONG count = --refs;
+        if ( !count ) delete this;
+        return count;
+    }
+    INSPECTABLE_STUBS
+    HRESULT STDMETHODCALLTYPE GetRuntimeClassName( HSTRING *name ) override
+    {
+        if ( !name ) return E_POINTER;
+        *name = nullptr;
+        return E_NOTIMPL;
+    }
+
+    /* IAsyncOperation<HSTRING> */
+    HRESULT STDMETHODCALLTYPE put_Completed( ICompletedHandler_HSTRING_ *value ) override
+    {
+        int terminal;
+        AcquireSRWLockExclusive( &lock );
+        if ( closed ) { ReleaseSRWLockExclusive( &lock ); return RO_E_CLOSED; }
+        if ( handler_set )
+        {
+            ReleaseSRWLockExclusive( &lock );
+            return E_ILLEGAL_DELEGATE_ASSIGNMENT_;
+        }
+        handler_set = TRUE;
+        terminal = status;
+        if ( value ) value->AddRef();
+        handler = value;
+        if ( terminal != STATUS_STARTED && value ) value->AddRef();
+        ReleaseSRWLockExclusive( &lock );
+        if ( terminal != STATUS_STARTED && value )
+        {
+            value->Invoke( this, terminal );
+            value->Release();
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_Completed( ICompletedHandler_HSTRING_ **value ) override
+    {
+        if ( !value ) return E_POINTER;
+        *value = nullptr;
+        AcquireSRWLockShared( &lock );
+        if ( closed ) { ReleaseSRWLockShared( &lock ); return RO_E_CLOSED; }
+        *value = handler;
+        if ( handler ) handler->AddRef();
+        ReleaseSRWLockShared( &lock );
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetResults( HSTRING *value ) override
+    {
+        if ( !value ) return E_POINTER;
+        *value = nullptr;
+        HRESULT hr = S_OK;
+        AcquireSRWLockShared( &lock );
+        if ( closed ) hr = RO_E_CLOSED;
+        else if ( status == STATUS_CANCELED ) hr = E_ABORT;
+        else if ( status == STATUS_ERROR ) hr = error;
+        else if ( status != STATUS_COMPLETED ) hr = E_ILLEGAL_METHOD_CALL_;
+        else if ( !key ) hr = E_OUTOFMEMORY;
+        else hr = WindowsDuplicateString( key, value );
+        ReleaseSRWLockShared( &lock );
+        return hr;
+    }
+
+    /* IAsyncInfo */
+    HRESULT STDMETHODCALLTYPE get_Id( UINT32 *id ) override
+    {
+        if ( !id ) return E_POINTER;
+        *id = 1;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_Status( int *value ) override
+    {
+        if ( !value ) return E_POINTER;
+        AcquireSRWLockShared( &lock );
+        if ( closed ) { ReleaseSRWLockShared( &lock ); return RO_E_CLOSED; }
+        *value = status;
+        ReleaseSRWLockShared( &lock );
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_ErrorCode( HRESULT *code ) override
+    {
+        if ( !code ) return E_POINTER;
+        AcquireSRWLockShared( &lock );
+        if ( closed ) { ReleaseSRWLockShared( &lock ); return RO_E_CLOSED; }
+        *code = error;
+        ReleaseSRWLockShared( &lock );
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Cancel() override
+    {
+        ICompletedHandler_HSTRING_ *notify = nullptr;
+        InterlockedExchange( &canceled, 1 );
+        AcquireSRWLockExclusive( &lock );
+        if ( closed ) { ReleaseSRWLockExclusive( &lock ); return RO_E_CLOSED; }
+        if ( status == STATUS_STARTED )
+        {
+            status = STATUS_CANCELED;
+            error = E_ABORT;
+            notify = handler;
+            if ( notify ) notify->AddRef();
+        }
+        ReleaseSRWLockExclusive( &lock );
+        if ( notify ) { notify->Invoke( this, STATUS_CANCELED ); notify->Release(); }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Close() override
+    {
+        AcquireSRWLockExclusive( &lock );
+        if ( status == STATUS_STARTED ) { ReleaseSRWLockExclusive( &lock ); return E_ILLEGAL_METHOD_CALL_; }
+        closed = true;
+        ReleaseSRWLockExclusive( &lock );
+        return S_OK;
+    }
+};
+
+static HRESULT start_store_key_operation( const char *key_type, HSTRING service_ticket, HSTRING publisher_user_id,
+                                          IInspectable **operation )
+{
+    if ( !operation ) return E_POINTER;
+    *operation = nullptr;
+    /* In WinRT an empty HSTRING is NULL. ServiceTicket is required; PublisherUserId is optional. */
+    if ( !service_ticket ) return E_INVALIDARG;
+    auto *value = new ( std::nothrow ) StoreKeyOperation();
+    if ( !value ) return E_OUTOFMEMORY;
+    const HRESULT hr = value->start( key_type, service_ticket, publisher_user_id );
+    if ( FAILED( hr ) )
+    {
+        value->Release();
+        return hr;
+    }
+    *operation = static_cast<IInspectable *>( static_cast<IAsyncOperation_HSTRING_ *>( value ) );
+    return S_OK; /* the initial reference belongs to the caller */
+}
+
 class StoreContext final : public IStoreContext_
 {
 public:
@@ -504,8 +832,16 @@ public:
         return S_OK;
     }
 
-    HRESULT STDMETHODCALLTYPE GetCustomerPurchaseIdAsync( HSTRING, HSTRING, IInspectable ** ) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE GetCustomerCollectionsIdAsync( HSTRING, HSTRING, IInspectable ** ) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetCustomerPurchaseIdAsync( HSTRING serviceTicket, HSTRING publisherUserId,
+                                                          IInspectable **operation ) override
+    {
+        return start_store_key_operation( "Purchase", serviceTicket, publisherUserId, operation );
+    }
+    HRESULT STDMETHODCALLTYPE GetCustomerCollectionsIdAsync( HSTRING serviceTicket, HSTRING publisherUserId,
+                                                             IInspectable **operation ) override
+    {
+        return start_store_key_operation( "Collections", serviceTicket, publisherUserId, operation );
+    }
     HRESULT STDMETHODCALLTYPE GetStoreProductForCurrentAppAsync( IInspectable ** ) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE GetStoreProductsAsync( IInspectable *, IInspectable *, IInspectable ** ) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE GetAssociatedStoreProductsAsync( IInspectable *, IInspectable ** ) override { return E_NOTIMPL; }

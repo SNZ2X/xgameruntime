@@ -285,50 +285,215 @@ HRESULT WINAPI XStoreImpl::XStoreReportConsumableFulfillmentResult( XAsyncBlock 
     return E_NOTIMPL;
 }
 
+struct user_store_id_context
+{
+    LONG refs, canceled, started, terminal;
+    XStoreContextHandle store_context;
+    UINT64 store_serial;
+    char *request, *key;
+    SIZE_T size;
+    IXThreadingImpl *threading;
+    XAsyncBlock *async;
+};
+static const char user_store_id_identity{};
+
+static void user_store_id_release( struct user_store_id_context *context )
+{
+    if ( InterlockedDecrement( &context->refs ) ) return;
+    if ( context->key )
+    {
+        SecureZeroMemory( context->key, context->size ? context->size : strlen( context->key ) );
+        free( context->key );
+    }
+    if ( context->request )
+    {
+        SecureZeroMemory( context->request, strlen( context->request ) );
+        free( context->request );
+    }
+    if ( context->threading ) ( context->threading )->Release();
+    free( context );
+}
+
+static void user_store_id_complete( struct user_store_id_context *context, XAsyncBlock *async, HRESULT hr, SIZE_T size )
+{
+    if ( !InterlockedCompareExchange( &context->terminal, 1, 0 ) )
+        ( context->threading )->XAsyncComplete( async, hr, size );
+}
+
+static BOOL user_store_id_context_valid( struct user_store_id_context *context )
+{
+    UINT64 xuid, serial;
+    return SUCCEEDED( entitled_store_identity( context->store_context, &xuid, &serial ) ) &&
+           serial == context->store_serial;
+}
+
+static DWORD WINAPI user_store_id_worker( void *arg )
+{
+    auto *context = static_cast<user_store_id_context *>( arg );
+    char *key = NULL;
+    HRESULT hr = E_ABORT;
+    if ( !InterlockedCompareExchange( &context->canceled, 0, 0 ) )
+        hr = xodus_user_store_id_xml( context->request, strlen( context->request ), &key, &context->canceled, 0 );
+    if ( SUCCEEDED( hr ) && !user_store_id_context_valid( context ) ) hr = E_INVALIDARG;
+    if ( InterlockedCompareExchange( &context->canceled, 0, 0 ) ) hr = E_ABORT;
+    if ( SUCCEEDED( hr ) && key )
+    {
+        context->key = key;
+        context->size = strlen( key ) + 1;
+        key = NULL;
+    }
+    else if ( key )
+    {
+        SecureZeroMemory( key, strlen( key ) );
+        free( key );
+    }
+    user_store_id_complete( context, context->async, hr, SUCCEEDED( hr ) ? context->size : 0 );
+    user_store_id_release( context );
+    return 0;
+}
+
+static HRESULT WINAPI user_store_id_provider( XAsyncOp op, const XAsyncProviderData *data )
+{
+    user_store_id_context *context = static_cast<user_store_id_context *>( data->context );
+    HANDLE worker;
+    HRESULT hr;
+
+    switch ( op )
+    {
+    case XAsyncOp::Begin:
+        return ( context->threading )->XAsyncSchedule( data->async, 0 );
+    case XAsyncOp::DoWork:
+        if ( InterlockedCompareExchange( &context->started, 1, 0 ) ) return E_PENDING;
+        if ( InterlockedCompareExchange( &context->canceled, 0, 0 ) ) return E_ABORT;
+        context->async = data->async;
+        InterlockedIncrement( &context->refs );
+        if ( !( worker = CreateThread( NULL, 0, user_store_id_worker, context, 0, NULL ) ) )
+        {
+            hr = HRESULT_FROM_WIN32( GetLastError() );
+            user_store_id_release( context );
+            return hr;
+        }
+        CloseHandle( worker );
+        return E_PENDING;
+    case XAsyncOp::GetResult:
+        if ( !user_store_id_context_valid( context ) ) return E_INVALIDARG;
+        if ( !context->key || !context->size ) return E_UNEXPECTED;
+        if ( !data->buffer || data->bufferSize < context->size )
+            return HRESULT_FROM_WIN32( ERROR_INSUFFICIENT_BUFFER );
+        memcpy( data->buffer, context->key, context->size );
+        return S_OK;
+    case XAsyncOp::Cancel:
+        InterlockedExchange( &context->canceled, 1 );
+        user_store_id_complete( context, data->async, E_ABORT, 0 );
+        return S_OK;
+    case XAsyncOp::Cleanup:
+        user_store_id_release( context );
+        return S_OK;
+    default:
+        return E_NOTIMPL;
+    }
+}
+
+static HRESULT user_store_id_begin( const XStoreContextHandle storeContextHandle, const char *keyType,
+                                    const char *serviceTicket, const char *publisherUserId, XAsyncBlock *async )
+{
+    struct user_store_id_context *context;
+    UINT64 xuid, serial;
+    HRESULT hr;
+
+    if ( !async || !serviceTicket || !*serviceTicket || strlen( serviceTicket ) > 32768 ||
+         ( publisherUserId && strlen( publisherUserId ) > 512 ) )
+        return E_INVALIDARG;
+    if ( FAILED( hr = entitled_store_identity( storeContextHandle, &xuid, &serial ) ) ) return hr;
+    if ( !( context = static_cast<std::remove_reference_t<decltype( context )>>( calloc( 1, sizeof( *context ) ) ) ) )
+        return E_OUTOFMEMORY;
+    context->refs = 1;
+    context->store_context = storeContextHandle;
+    context->store_serial = serial;
+    hr = xodus_user_store_id_body( keyType, serviceTicket, publisherUserId, &context->request );
+    if ( FAILED( hr ) )
+    {
+        user_store_id_release( context );
+        return hr;
+    }
+    if ( FAILED( hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&context->threading ) ) )
+    {
+        user_store_id_release( context );
+        return hr;
+    }
+    hr = ( context->threading )
+             ->XAsyncBegin( async, context, &user_store_id_identity, "XStoreGetUserStoreIdAsync",
+                            user_store_id_provider );
+    if ( FAILED( hr ) ) user_store_id_release( context );
+    return hr;
+}
+
+static HRESULT user_store_id_result_size( XAsyncBlock *async, SIZE_T *size )
+{
+    IXThreadingImpl *threading;
+    HRESULT hr;
+    if ( !async || !size ) return E_INVALIDARG;
+    if ( FAILED( hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&threading ) ) ) return hr;
+    hr = ( threading )->XAsyncGetResultSize( async, size );
+    ( threading )->Release();
+    return hr;
+}
+
+static HRESULT user_store_id_result( XAsyncBlock *async, SIZE_T size, char *result )
+{
+    IXThreadingImpl *threading;
+    HRESULT hr;
+    if ( !async || !result ) return E_INVALIDARG;
+    if ( FAILED( hr = QueryApiImpl( CLSID_XThreadingImpl, IID_IXThreadingImpl, ( void ** )&threading ) ) ) return hr;
+    hr = ( threading )->XAsyncGetResult( async, &user_store_id_identity, size, result, NULL );
+    ( threading )->Release();
+    return hr;
+}
+
 HRESULT WINAPI XStoreImpl::XStoreGetUserCollectionsIdAsync( const XStoreContextHandle storeContextHandle,
                                                             const char *serviceTicket, const char *publisherUserId,
                                                             XAsyncBlock *async )
 {
-    ( void )0;
-    NEXUS_STORE_META( 21, E_NOTIMPL, 0, NULL );
-    return E_NOTIMPL;
+    HRESULT hr = user_store_id_begin( storeContextHandle, "Collections", serviceTicket, publisherUserId, async );
+    NEXUS_STORE_META( 21, hr, 0, NULL );
+    return hr;
 }
 
 HRESULT WINAPI XStoreImpl::XStoreGetUserCollectionsIdResultSize( XAsyncBlock *async, SIZE_T *size )
 {
-    ( void )0;
-    NEXUS_STORE_META( 22, E_NOTIMPL, 0, NULL );
-    return E_NOTIMPL;
+    HRESULT hr = user_store_id_result_size( async, size );
+    NEXUS_STORE_META( 22, hr, 0, NULL );
+    return hr;
 }
 
 HRESULT WINAPI XStoreImpl::XStoreGetUserCollectionsIdResult( XAsyncBlock *async, SIZE_T size, char *result )
 {
-    ( void )0;
-    NEXUS_STORE_META( 23, E_NOTIMPL, 0, NULL );
-    return E_NOTIMPL;
+    HRESULT hr = user_store_id_result( async, size, result );
+    NEXUS_STORE_META( 23, hr, 0, NULL );
+    return hr;
 }
 
 HRESULT WINAPI XStoreImpl::XStoreGetUserPurchaseIdAsync( const XStoreContextHandle storeContextHandle,
                                                          const char *serviceTicket, const char *publisherUserId,
                                                          XAsyncBlock *async )
 {
-    ( void )0;
-    NEXUS_STORE_META( 24, E_NOTIMPL, 0, NULL );
-    return E_NOTIMPL;
+    HRESULT hr = user_store_id_begin( storeContextHandle, "Purchase", serviceTicket, publisherUserId, async );
+    NEXUS_STORE_META( 24, hr, 0, NULL );
+    return hr;
 }
 
 HRESULT WINAPI XStoreImpl::XStoreGetUserPurchaseIdResultSize( XAsyncBlock *async, SIZE_T *size )
 {
-    ( void )0;
-    NEXUS_STORE_META( 25, E_NOTIMPL, 0, NULL );
-    return E_NOTIMPL;
+    HRESULT hr = user_store_id_result_size( async, size );
+    NEXUS_STORE_META( 25, hr, 0, NULL );
+    return hr;
 }
 
 HRESULT WINAPI XStoreImpl::XStoreGetUserPurchaseIdResult( XAsyncBlock *async, SIZE_T size, char *result )
 {
-    ( void )0;
-    NEXUS_STORE_META( 26, E_NOTIMPL, 0, NULL );
-    return E_NOTIMPL;
+    HRESULT hr = user_store_id_result( async, size, result );
+    NEXUS_STORE_META( 26, hr, 0, NULL );
+    return hr;
 }
 
 struct store_license_context

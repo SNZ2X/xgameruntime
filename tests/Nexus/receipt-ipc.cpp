@@ -58,6 +58,9 @@ struct Peer
     SOCKET listener = INVALID_SOCKET;
     HANDLE thread = nullptr, framed = nullptr, release = nullptr, stop = nullptr, poke = nullptr;
     bool partial_body = false, malformed = false;
+    UINT16 request_type = 5;
+    std::string response =
+        "<StoreLicenseTokenResponse><Hresult>0</Hresult><Token>synthetic-token</Token></StoreLicenseTokenResponse>";
     std::atomic<bool> accepted{false}, valid{false};
 };
 static bool receive_all(SOCKET s, char *out, int length)
@@ -76,7 +79,7 @@ static DWORD WINAPI serve(void *raw)
     if (s == INVALID_SOCKET) return 0;
     p.accepted = true;
     DWORD timeout = 1500; setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,reinterpret_cast<char *>(&timeout),sizeof(timeout));
-    char key[64],header[8]; UINT32 magic=0x58445358; UINT16 type=5,count=0;
+    char key[64],header[8]; UINT32 magic=0x58445358; UINT16 type=p.request_type,count=0;
     bool valid = receive_all(s,key,64) && receive_all(s,header,8);
     if (valid)
     {
@@ -85,9 +88,8 @@ static DWORD WINAPI serve(void *raw)
                 !memcmp(header+4,&type,2) && count && receive_all(s,body.data(),count);
     }
     p.valid = valid;
-    const std::string response = p.malformed ? "<Wrong/>" :
-        "<StoreLicenseTokenResponse><Hresult>0</Hresult><Token>synthetic-token</Token></StoreLicenseTokenResponse>";
-    type=6; count=static_cast<UINT16>(response.size());
+    const std::string response = p.malformed ? "<Wrong/>" : p.response;
+    type=p.request_type+1; count=static_cast<UINT16>(response.size());
     memcpy(header,&magic,4); memcpy(header+4,&type,2); memcpy(header+6,&count,2);
     if (p.partial_body) { send(s,header,8,0); send(s,response.data(),3,0); }
     SetEvent(p.framed);
@@ -133,7 +135,7 @@ static void stop(Peer &p)
 struct Call
 {
     LONG canceled=0; ULONGLONG deadline=0;
-    bool entitlement=false, direct=false;
+    bool entitlement=false, direct=false, user_store_id=false;
     const char *body="ping"; SIZE_T size=4;
     char *token=nullptr; entitled_snapshot *snapshot=nullptr;
     HRESULT result=E_PENDING; HANDLE thread=nullptr; ULONGLONG elapsed=0;
@@ -144,6 +146,7 @@ static DWORD WINAPI invoke(void *raw)
     if (c.entitlement)
         c.result=entitled_fetch("<Request><ParentProductId>B00000000001</ParentProductId><Market>US</Market>"
             "<Language>en-US</Language><ProductKinds>1</ProductKinds></Request>",&c.canceled,&c.snapshot);
+    else if (c.user_store_id) c.result=c.direct ? xodus_user_store_id_xml(c.body,c.size,&c.token) : xodus_user_store_id_xml(c.body,c.size,&c.token,&c.canceled,c.deadline);
     else if (c.direct) c.result=xodus_store_license_xml(c.body,c.size,&c.token);
     else c.result=FixtureLicense(c.body,c.size,&c.token,&c.canceled,c.deadline);
     c.elapsed=RealReceiptTick()-began; return 0;
@@ -209,6 +212,59 @@ static void ordinary(bool malformed)
         c.result==S_OK && c.token && !strcmp(c.token,"synthetic-token"));
     finish(c); stop(p);
 }
+static void user_store_id_body()
+{
+    char *body=nullptr;
+    CHECK("user-store-id-body",xodus_user_store_id_body("Collections","synthetic-ticket","publisher",&body)==S_OK);
+    CHECK("user-store-id-body-shape",(body && strstr(body,"<KeyType>Collections</KeyType>") &&
+        strstr(body,"<ServiceTicket>synthetic-ticket</ServiceTicket>") &&
+        strstr(body,"<PublisherUserId>publisher</PublisherUserId>")));
+    free(body);
+    body=nullptr;
+    CHECK("user-store-id-body-rejects-kind",
+        xodus_user_store_id_body("Other","synthetic-ticket",nullptr,&body)==E_INVALIDARG && !body);
+    CHECK("user-store-id-body-rejects-empty-ticket",
+        xodus_user_store_id_body("Purchase","",nullptr,&body)==E_INVALIDARG && !body);
+    CHECK("user-store-id-body-rejects-control-ticket",
+        xodus_user_store_id_body("Collections","bad\nticket",nullptr,&body)==E_INVALIDARG && !body);
+    CHECK("user-store-id-body-rejects-control-publisher",
+        xodus_user_store_id_body("Collections","synthetic-ticket","bad\rpub",&body)==E_INVALIDARG && !body);
+    CHECK("user-store-id-body-rejects-null-out",
+        xodus_user_store_id_body("Collections","synthetic-ticket",nullptr,nullptr)==E_INVALIDARG);
+}
+static void user_store_id()
+{
+    Peer p; p.request_type=7;
+    p.response="<StoreUserStoreIdResponse><Hresult>0</Hresult><Key>synthetic-store-key</Key></StoreUserStoreIdResponse>";
+    start(p);
+    Call c; c.user_store_id=true; c.direct=true;
+    c.body="<StoreUserStoreIdRequest><KeyType>Collections</KeyType><ServiceTicket>synthetic</ServiceTicket>"
+        "</StoreUserStoreIdRequest>";
+    c.size=strlen(c.body); SetEvent(p.release); launch(c);
+    CHECK("user-store-id-completes",WaitForSingleObject(c.thread,3000)==WAIT_OBJECT_0);
+    CHECK("user-store-id-framing",p.valid);
+    CHECK("user-store-id-key",c.result==S_OK && c.token && !strcmp(c.token,"synthetic-store-key"));
+    finish(c); stop(p);
+
+    Peer bad; bad.request_type=7;
+    bad.response="<StoreUserStoreIdResponse><Hresult>-1</Hresult><Key>bad</Key></StoreUserStoreIdResponse>";
+    start(bad);
+    Call b; b.user_store_id=true; b.direct=true;
+    b.body=c.body; b.size=c.size; SetEvent(bad.release); launch(b);
+    CHECK("user-store-id-rejects-negative-hresult",
+        WaitForSingleObject(b.thread,3000)==WAIT_OBJECT_0 && b.result==E_UNEXPECTED && !b.token);
+    finish(b); stop(bad);
+
+    Peer held; held.request_type=7; held.response=p.response;
+    start(held);
+    Call h; h.user_store_id=true; h.direct=false;
+    h.body=c.body; h.size=c.size; launch(h);
+    CHECK("user-store-id-cancel-framed",WaitForSingleObject(held.framed,3000)==WAIT_OBJECT_0);
+    InterlockedExchange(&h.canceled,1);
+    CHECK("user-store-id-cancel-aborts",WaitForSingleObject(h.thread,2000)==WAIT_OBJECT_0 && h.result==E_ABORT && !h.token);
+    SetEvent(held.release);
+    finish(h); stop(held);
+}
 int main()
 {
     setvbuf(stdout,nullptr,_IONBF,0); WSADATA data;
@@ -220,7 +276,7 @@ int main()
     held_cancel(false,false); held_cancel(false,true); held_cancel(true,true);
     remaining_budget(false); remaining_budget(true);
     before_admission(true,false); before_admission(false,false); before_admission(true,true);
-    ceiling(true); ceiling(false); ordinary(false); ordinary(true);
+    ceiling(true); ceiling(false); ordinary(false); ordinary(true); user_store_id_body(); user_store_id();
     SetEnvironmentVariableA("XODUS_BRIDGE_PORT",nullptr); SetEnvironmentVariableA("XODUS_BRIDGE_KEY",nullptr);
     WSACleanup(); printf("CHECKS %u FAILURES %u\n",checks,failures); return failures?1:0;
 }
